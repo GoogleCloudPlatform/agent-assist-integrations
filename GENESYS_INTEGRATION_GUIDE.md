@@ -332,7 +332,7 @@ export SF_CONNECTED_APP_CONSUMER_SECRET="<your-connected-app-client-secret>"
 1. **Deploy UI Connector (`ui-connector`)**:
    ```bash
    cd aa-integration-backend
-   sh ./deploy.sh
+   ./deploy.sh
    ```
    * The UI Connector exposes endpoints for JWT registration, token refresh, and Dialogflow API proxying.
    * Service URL: `https://${CONNECTOR_SERVICE_NAME}-${PROJECT_NUMBER}.${SERVICE_REGION}.run.app`
@@ -351,10 +351,11 @@ The AudioHook Interceptor receives dual-channel WebSockets from Genesys Cloud, s
    cd genesyscloud/genesyscloud-audiohook
    cp .env.sample .env
    ```
+   * Set `API_KEY` (and optionally `CLIENT_SECRET`) in `.env`, or leave them empty if you pre-created the Secret Manager secrets `audiohook-api-key` / `audiohook-client-secret` (`API_KEY_SECRET_NAME` / `CLIENT_SECRET_NAME`). `deploy.sh` stores them in Secret Manager and injects pinned versions into Cloud Run via `--set-secrets` (never plaintext `--set-env-vars`).
 
 2. **Deploy to Cloud Run**:
    ```bash
-   sh ./deploy.sh
+   ./deploy.sh
    ```
    * Deployed endpoint: `wss://${AUDIOHOOK_SERVICE_NAME}-${PROJECT_NUMBER}.${SERVICE_REGION}.run.app/connect`
 

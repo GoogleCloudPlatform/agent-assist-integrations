@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#!/bin/bash
-#
 # A script for Agent Assist Backend Module deployment. Estimation: 10min.
 # Please update the value of environment variables as necessary before running the script.
 #
@@ -43,7 +42,7 @@
 #     4. Customize authentication method by modifying `auth.check_auth()` method under folder `/ui-connector`.
 #
 # How to run this script:
-#     cd aa-integration-backend/ && sh ./deploy.sh
+#     cd aa-integration-backend/ && ./deploy.sh
 
 set -e  # exit the script with a non-zero status if any individual command fails.
 
@@ -84,6 +83,9 @@ export SERVICE_REGION='us-central1'
 
 # The name of your JWT secret.
 export JWT_SECRET_NAME='aa-integration-jwt-secret'
+
+# The Secret Manager secret name for the optional Five9 trust token.
+export FIVE9_TRUST_TOKEN_SECRET_NAME=${FIVE9_TRUST_TOKEN_SECRET_NAME:='five9-trust-token'}
 
 # Configurations for Memorystore for Redis (using Direct Egress).
 export VPC_NETWORK='default'
@@ -231,6 +233,42 @@ gcloud projects add-iam-policy-binding $GCP_PROJECT_ID \
 
 echo -e '\n\n ===================== Create a JWT Secret Key ===================== \n\n'
 
+# Ensures a Secret Manager secret exists and prints its pinned numeric version.
+sync_secret() {
+  local secret_name="$1"
+  local secret_value="$2"
+  local project_id="$3"
+  local region="$4"
+  local ver_name
+
+  if [[ -n "$secret_value" ]]; then
+    if ! gcloud secrets describe "$secret_name" --project="$project_id" >/dev/null 2>&1; then
+      local rep_flags=(--replication-policy=automatic)
+      if [[ -n "$region" ]]; then
+        rep_flags=(--replication-policy=user-managed --locations="$region")
+      fi
+      gcloud secrets create "$secret_name" \
+        --project="$project_id" \
+        "${rep_flags[@]}" \
+        --quiet >/dev/null
+    fi
+    ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
+      --project="$project_id" \
+      --data-file=- \
+      --format="value(name)")
+    printf '%s' "${ver_name##*/}"
+    return 0
+  fi
+
+  ver_name=$(gcloud secrets versions list "$secret_name" \
+    --project="$project_id" \
+    --filter="state=ENABLED" \
+    --sort-by="~createTime" \
+    --limit=1 \
+    --format="value(name)" 2>/dev/null || true)
+  printf '%s' "${ver_name##*/}"
+}
+
 # Create or update a JWT secret key.
 if [[ $JWT_SECRET_NAME = `gcloud secrets list --filter=$JWT_SECRET_NAME --format='value(NAME)' | grep ^$JWT_SECRET_NAME$` ]]; then
   printf $JWT_SECRET_KEY | gcloud secrets versions add $JWT_SECRET_NAME --data-file=-
@@ -240,6 +278,13 @@ else
     --data-file=- \
     --replication-policy=user-managed \
     --locations=$SERVICE_REGION
+fi
+
+# Store optional Five9 trust token in Secret Manager (never as plaintext env var).
+CONNECTOR_SECRETS="/secret/jwt_secret_key=${JWT_SECRET_NAME}:latest"
+FIVE9_TRUST_TOKEN_SECRET_VERSION=$(sync_secret "$FIVE9_TRUST_TOKEN_SECRET_NAME" "${FIVE9_TRUST_TOKEN:-}" "$GCP_PROJECT_ID" "$SERVICE_REGION")
+if [[ -n "$FIVE9_TRUST_TOKEN_SECRET_VERSION" ]]; then
+  CONNECTOR_SECRETS="${CONNECTOR_SECRETS},FIVE9_TRUST_TOKEN=${FIVE9_TRUST_TOKEN_SECRET_NAME}:${FIVE9_TRUST_TOKEN_SECRET_VERSION}"
 fi
 
 
@@ -280,8 +325,9 @@ export REDIS_PORT=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $
 
 # Progressive upgrade: when REDIS_TLS_ENABLED=true, export Memorystore Server CA
 # certificate(s) to Secret Manager and mount them on Cloud Run services.
+REDIS_TLS_ENV_ARGS=()
 REDIS_TLS_RUN_ARGS=()
-if [[ "${REDIS_TLS_ENABLED,,}" == "true" ]]; then
+if [[ "$(printf '%s' "$REDIS_TLS_ENABLED" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
   REDIS_CA_PEM="$(gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format='value[separator="\n"](serverCaCerts[].cert)')"
   if [[ -z "$REDIS_CA_PEM" ]]; then
     echo "Error: REDIS_TLS_ENABLED=true but no serverCaCerts found on Redis instance $REDIS_INSTANCE_ID." >&2
@@ -297,10 +343,14 @@ if [[ "${REDIS_TLS_ENABLED,,}" == "true" ]]; then
       --replication-policy=user-managed \
       --locations=$SERVICE_REGION
   fi
-  REDIS_TLS_RUN_ARGS+=(
-    --update-secrets=/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest
+  CONNECTOR_SECRETS="${CONNECTOR_SECRETS},/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest"
+  REDIS_TLS_ENV_ARGS+=(
     --set-env-vars REDIS_TLS_ENABLED=true
     --set-env-vars REDIS_CA_CERT_PATH=/secret/redis_ca_cert.pem
+  )
+  REDIS_TLS_RUN_ARGS+=(
+    --update-secrets=/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest
+    "${REDIS_TLS_ENV_ARGS[@]}"
   )
 fi
 
@@ -323,7 +373,7 @@ if [[ -z $VPC_CONNECTOR_NAME ]]; then
   --min-instances=1 \
   --concurrency=80 \
   --no-cpu-throttling \
-  --update-secrets=/secret/jwt_secret_key=${JWT_SECRET_NAME}:latest \
+  --set-secrets="$CONNECTOR_SECRETS" \
   --set-env-vars REDISHOST=$REDIS_HOST \
   --set-env-vars REDISPORT=$REDIS_PORT \
   --set-env-vars GCP_PROJECT_ID=$GCP_PROJECT_ID \
@@ -336,8 +386,7 @@ if [[ -z $VPC_CONNECTOR_NAME ]]; then
   --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
   --set-env-vars TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID \
   --set-env-vars APP_AUTH_OPTION=$APP_AUTH_OPTION \
-  --set-env-vars FIVE9_TRUST_TOKEN=$FIVE9_TRUST_TOKEN \
-  "${REDIS_TLS_RUN_ARGS[@]}"
+  "${REDIS_TLS_ENV_ARGS[@]}"
 
 else
   echo "Deploying with a Serverless VPC Access connector."
@@ -352,7 +401,7 @@ else
     --clear-network \
     --min-instances=1 \
     --no-cpu-throttling \
-    --update-secrets=/secret/jwt_secret_key=${JWT_SECRET_NAME}:latest \
+    --set-secrets="$CONNECTOR_SECRETS" \
     --set-env-vars REDISHOST=$REDIS_HOST \
     --set-env-vars REDISPORT=$REDIS_PORT \
     --set-env-vars GCP_PROJECT_ID=$GCP_PROJECT_ID \
@@ -365,8 +414,7 @@ else
     --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
     --set-env-vars TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID \
     --set-env-vars APP_AUTH_OPTION=$APP_AUTH_OPTION \
-    --set-env-vars FIVE9_TRUST_TOKEN=$FIVE9_TRUST_TOKEN \
-    "${REDIS_TLS_RUN_ARGS[@]}"
+    "${REDIS_TLS_ENV_ARGS[@]}"
 fi
 
 
