@@ -38,10 +38,17 @@ gcloud iam service-accounts delete \
 gcloud secrets delete \
   $JWT_SECRET_NAME
 
-# Delete the Five9 trust token secret if it exists.
+# Delete the Five9 secrets if they exist.
 if gcloud secrets describe "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
   gcloud secrets delete \
     "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}" \
+    --project="$GCP_PROJECT_ID" \
+    --quiet
+fi
+
+if gcloud secrets describe "${FIVE9_API_KEY_SECRET_NAME:-five9-api-key}" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
+  gcloud secrets delete \
+    "${FIVE9_API_KEY_SECRET_NAME:-five9-api-key}" \
     --project="$GCP_PROJECT_ID" \
     --quiet
 fi

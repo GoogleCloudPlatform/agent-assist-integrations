@@ -232,34 +232,50 @@ sync_secret() {
   local secret_value="$2"
   local project_id="$3"
   local region="$4"
-  local ver_name
+  local err ver_name latest_ver_name latest_ver existing_val
 
-  if [[ -n "$secret_value" ]]; then
-    if ! gcloud secrets describe "$secret_name" --project="$project_id" >/dev/null 2>&1; then
-      local rep_flags=(--replication-policy=automatic)
-      if [[ -n "$region" ]]; then
-        rep_flags=(--replication-policy=user-managed --locations="$region")
-      fi
-      gcloud secrets create "$secret_name" \
-        --project="$project_id" \
-        "${rep_flags[@]}" \
-        --quiet >/dev/null
+  if ! err=$(gcloud secrets describe "$secret_name" --project="$project_id" 2>&1 >/dev/null); then
+    if [[ "$err" != *"NOT_FOUND"* ]]; then
+      echo "$err" >&2
+      return 1
     fi
-    ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
+    if [[ -z "$secret_value" ]]; then
+      return 0
+    fi
+    local rep_flags=(--replication-policy=automatic)
+    if [[ -n "$region" ]]; then
+      rep_flags=(--replication-policy=user-managed --locations="$region")
+    fi
+    gcloud secrets create "$secret_name" \
       --project="$project_id" \
-      --data-file=- \
-      --format="value(name)")
-    printf '%s' "${ver_name##*/}"
-    return 0
+      "${rep_flags[@]}" \
+      --quiet >/dev/null || return 1
   fi
 
-  ver_name=$(gcloud secrets versions list "$secret_name" \
+  latest_ver_name=$(gcloud secrets versions list "$secret_name" \
     --project="$project_id" \
     --filter="state=ENABLED" \
     --sort-by="~createTime" \
     --limit=1 \
-    --format="value(name)" 2>/dev/null || true)
-  printf '%s' "${ver_name##*/}"
+    --format="value(name)") || return 1
+  latest_ver="${latest_ver_name##*/}"
+
+  if [[ -n "$secret_value" ]]; then
+    if [[ -n "$latest_ver" ]] && \
+       existing_val=$(gcloud secrets versions access "$latest_ver" --secret="$secret_name" --project="$project_id" 2>/dev/null && printf x) && \
+       [[ "$existing_val" == "${secret_value}x" ]]; then
+      printf '%s' "$latest_ver"
+      return 0
+    fi
+    ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
+      --project="$project_id" \
+      --data-file=- \
+      --format="value(name)") || return 1
+    printf '%s' "${ver_name##*/}"
+    return 0
+  fi
+
+  printf '%s' "$latest_ver"
 }
 
 # Create or update a JWT secret key.
@@ -275,7 +291,7 @@ fi
 
 # Store optional Five9 trust token in Secret Manager (never as plaintext env var).
 CONNECTOR_SECRETS="/secret/jwt_secret_key=${JWT_SECRET_NAME}:latest"
-FIVE9_TRUST_TOKEN_SECRET_VERSION=$(sync_secret "$FIVE9_TRUST_TOKEN_SECRET_NAME" "${FIVE9_TRUST_TOKEN:-}" "$GCP_PROJECT_ID" "$SERVICE_REGION")
+FIVE9_TRUST_TOKEN_SECRET_VERSION=$(sync_secret "$FIVE9_TRUST_TOKEN_SECRET_NAME" "${FIVE9_TRUST_TOKEN:-}" "$GCP_PROJECT_ID" "$SERVICE_REGION") || exit 1
 if [[ -n "$FIVE9_TRUST_TOKEN_SECRET_VERSION" ]]; then
   CONNECTOR_SECRETS="${CONNECTOR_SECRETS},FIVE9_TRUST_TOKEN=${FIVE9_TRUST_TOKEN_SECRET_NAME}:${FIVE9_TRUST_TOKEN_SECRET_VERSION}"
 fi
