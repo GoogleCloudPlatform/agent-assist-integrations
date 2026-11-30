@@ -297,7 +297,7 @@ if [[ "$REDIS_INSTANCE_ID" = \
   echo "Skip creating redis instance $REDIS_INSTANCE_ID as it exists."
 else
   REDIS_CREATE_TLS_ARGS=()
-  if [[ "${REDIS_TLS_ENABLED,,}" == "true" ]]; then
+  if [[ "$(printf '%s' "$REDIS_TLS_ENABLED" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
     REDIS_CREATE_TLS_ARGS+=(--transit-encryption-mode=SERVER_AUTHENTICATION)
   fi
   gcloud redis instances create $REDIS_INSTANCE_ID --size=5 --region=$SERVICE_REGION "${REDIS_CREATE_TLS_ARGS[@]}" --format=json
@@ -380,7 +380,6 @@ if [[ -z $VPC_CONNECTOR_NAME ]]; then
   --set-env-vars AUTH_OPTION=$AUTH_OPTION \
   --set-env-vars SALESFORCE_DOMAIN=$SALESFORCE_DOMAIN \
   --set-env-vars SALESFORCE_ORGANIZATION_ID=$SALESFORCE_ORGANIZATION_ID \
-  --set-env-vars GENESYS_CLOUD_REGION=$GENESYS_CLOUD_REGION \
   --set-env-vars GENESYS_CLOUD_ENVIRONMENT=$GENESYS_CLOUD_ENVIRONMENT \
   --set-env-vars GENESYS_CLOUD_REGION="${GENESYS_CLOUD_REGION:-mypurecloud.com}" \
   --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
@@ -408,7 +407,6 @@ else
     --set-env-vars AUTH_OPTION=$AUTH_OPTION \
     --set-env-vars SALESFORCE_DOMAIN=$SALESFORCE_DOMAIN \
     --set-env-vars SALESFORCE_ORGANIZATION_ID=$SALESFORCE_ORGANIZATION_ID \
-    --set-env-vars GENESYS_CLOUD_REGION=$GENESYS_CLOUD_REGION \
     --set-env-vars GENESYS_CLOUD_ENVIRONMENT=$GENESYS_CLOUD_ENVIRONMENT \
     --set-env-vars GENESYS_CLOUD_REGION="${GENESYS_CLOUD_REGION:-mypurecloud.com}" \
     --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
