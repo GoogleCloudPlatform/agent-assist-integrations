@@ -105,7 +105,7 @@ sync_secret() {
     ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
       --project="$project_id" \
       --data-file=- \
-      --format="value(name)")
+      --format="value(name)") || exit 1
     printf '%s' "${ver_name##*/}"
     return 0
   fi
@@ -122,7 +122,7 @@ sync_secret() {
 SECRETS=()
 for spec in "API_KEY:API_KEY_SECRET_NAME:API_KEY" "CLIENT_SECRET:CLIENT_SECRET_NAME:CLIENT_SECRET"; do
   IFS=':' read -r env_var name_var val_var <<< "$spec"
-  ver=$(sync_secret "${!name_var}" "${!val_var}" "$GCP_PROJECT_ID" "$SECRET_REGION")
+  ver=$(sync_secret "${!name_var}" "${!val_var}" "$GCP_PROJECT_ID" "$SECRET_REGION") || exit 1
   if [[ -n "$ver" ]]; then
     SECRETS+=("${env_var}=${!name_var}:${ver}")
   fi

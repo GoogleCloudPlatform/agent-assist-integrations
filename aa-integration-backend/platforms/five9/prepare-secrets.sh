@@ -32,7 +32,7 @@ gcloud services enable secretmanager.googleapis.com \
   --quiet
 
 # Resolve the Cloud Run runtime service account (defaults to Compute Engine default SA).
-project_number=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+project_number=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)') || exit 1
 runtime_sa=$(gcloud run services describe "$service_name" \
   --region="$REGION" \
   --project="$PROJECT_ID" \
@@ -57,7 +57,7 @@ sync_secret() {
     ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
       --project="$PROJECT_ID" \
       --data-file=- \
-      --format="value(name)")
+      --format="value(name)") || exit 1
     printf '%s' "${ver_name##*/}"
     return 0
   fi
@@ -80,7 +80,7 @@ attach_secret() {
   local required="$4"
 
   local version
-  version=$(sync_secret "$secret_name" "$secret_value")
+  version=$(sync_secret "$secret_name" "$secret_value") || exit 1
   if [[ -z "$version" ]]; then
     if [[ "$required" == "true" ]]; then
       echo "Error: $env_var is not set and secret '$secret_name' has no enabled versions." >&2

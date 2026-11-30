@@ -168,7 +168,7 @@ deploy-grpc: ## Deploy gRPC Service
 deploy-http: ## Deploy HTTP Service
 	@echo "$(BLUE)Starting HTTP Deployment...$(RESET)"
 	@SECRETS=$$(bash ./prepare-secrets.sh "$(HTTP_SERVICE_NAME)" required) && \
-	CONNECTOR_SERVICE_NAME=$$(grep CONNECTOR_SERVICE_NAME ../../.env | cut -d '=' -f2 | tr -d "'") && \
+	CONNECTOR_SERVICE_NAME=$$( (grep CONNECTOR_SERVICE_NAME ../../.env 2>/dev/null || echo "ui-connector") | cut -d '=' -f2 | tr -d "'") && \
 	UI_CONNECTOR_URL=$$(gcloud run services describe $$CONNECTOR_SERVICE_NAME --platform managed --region $(REGION) --format 'value(status.url)') && \
 	echo "UI Connector URL: $$UI_CONNECTOR_URL" && \
 	gcloud run deploy $(HTTP_SERVICE_NAME) \

@@ -255,7 +255,7 @@ sync_secret() {
     ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
       --project="$project_id" \
       --data-file=- \
-      --format="value(name)")
+      --format="value(name)") || exit 1
     printf '%s' "${ver_name##*/}"
     return 0
   fi
@@ -282,7 +282,7 @@ fi
 
 # Store optional Five9 trust token in Secret Manager (never as plaintext env var).
 CONNECTOR_SECRETS="/secret/jwt_secret_key=${JWT_SECRET_NAME}:latest"
-FIVE9_TRUST_TOKEN_SECRET_VERSION=$(sync_secret "$FIVE9_TRUST_TOKEN_SECRET_NAME" "${FIVE9_TRUST_TOKEN:-}" "$GCP_PROJECT_ID" "$SERVICE_REGION")
+FIVE9_TRUST_TOKEN_SECRET_VERSION=$(sync_secret "$FIVE9_TRUST_TOKEN_SECRET_NAME" "${FIVE9_TRUST_TOKEN:-}" "$GCP_PROJECT_ID" "$SERVICE_REGION") || exit 1
 if [[ -n "$FIVE9_TRUST_TOKEN_SECRET_VERSION" ]]; then
   CONNECTOR_SECRETS="${CONNECTOR_SECRETS},FIVE9_TRUST_TOKEN=${FIVE9_TRUST_TOKEN_SECRET_NAME}:${FIVE9_TRUST_TOKEN_SECRET_VERSION}"
 fi
