@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#!/bin/bash
-#
 # A script for Agent Assist Backend Module deployment. Estimation: 10min.
 # Please update the value of environment variables as necessary before running the script.
 #
@@ -43,7 +42,7 @@
 #     4. Customize authentication method by modifying `auth.check_auth()` method under folder `/ui-connector`.
 #
 # How to run this script:
-#     cd aa-integration-backend/ && sh ./deploy.sh
+#     cd aa-integration-backend/ && ./deploy.sh
 
 set -e  # exit the script with a non-zero status if any individual command fails.
 

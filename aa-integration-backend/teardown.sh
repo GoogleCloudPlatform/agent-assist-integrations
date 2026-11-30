@@ -39,9 +39,11 @@ gcloud secrets delete \
   $JWT_SECRET_NAME
 
 # Delete the Five9 trust token secret if it exists.
-if gcloud secrets describe "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}" >/dev/null 2>&1; then
+if gcloud secrets describe "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
   gcloud secrets delete \
-    "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}"
+    "${FIVE9_TRUST_TOKEN_SECRET_NAME:-five9-trust-token}" \
+    --project="$GCP_PROJECT_ID" \
+    --quiet
 fi
 
 # Delete a Redis instance in the same region as your Cloud Run services.
