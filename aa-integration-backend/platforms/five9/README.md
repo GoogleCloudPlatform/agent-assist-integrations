@@ -43,6 +43,14 @@ The solution uses a split-service architecture to handle the distinct requiremen
 ### Prerequisites
 
 - **Google Cloud Project**: With Dialogflow and Agent Assist enabled.
+- **Deployer IAM Roles**: Your GCP account (or CI/CD service account) needs `roles/owner` or the following predefined roles:
+    - Service Usage Admin (`roles/serviceusage.serviceUsageAdmin`)
+    - Secret Manager Admin (`roles/secretmanager.admin`)
+    - Cloud Run Admin (`roles/run.admin`)
+    - Service Account User (`roles/iam.serviceAccountUser`)
+    - Cloud Build Editor (`roles/cloudbuild.builds.editor`)
+    - Artifact Registry Administrator (`roles/artifactregistry.admin`)
+    - Storage Admin (`roles/storage.admin`)
 - **Five9 Administrator Access**: To configure Mediastream subscription and Classic Connector.
 - **Google Cloud CLI (`gcloud`)**: For Cloud Run deployment. [Install Guide](https://cloud.google.com/sdk/docs/install)
 - **Make**: For running deployment scripts.
@@ -69,8 +77,10 @@ The solution uses a split-service architecture to handle the distinct requiremen
     | `REGION` | The region where your Cloud Run services will be deployed. |
     | `FEATURES` | The features to enable for Agent Assist. See https://docs.cloud.google.com/agent-assist/docs/ui-modules for more information. |
     | `CONVERSATION_PROFILE_NAME` | The Agent Assist Conversation Profile Resource ID. |
-    | `FIVE9_TRUST_TOKEN` | A secure token for validating Five9 requests (generated below). |
-    | `FIVE9_API_KEY` | API Key for Five9. |
+    | `FIVE9_TRUST_TOKEN` | A secure token for validating Five9 requests (generated below). Stored in Secret Manager (`FIVE9_TRUST_TOKEN_SECRET_NAME`) on deploy. |
+    | `FIVE9_API_KEY` | API Key for Five9. Stored in Secret Manager (`FIVE9_API_KEY_SECRET_NAME`) on deploy. |
+    | `FIVE9_TRUST_TOKEN_SECRET_NAME` | Secret Manager secret name for `FIVE9_TRUST_TOKEN` (default: `five9-trust-token`). |
+    | `FIVE9_API_KEY_SECRET_NAME` | Secret Manager secret name for `FIVE9_API_KEY` (default: `five9-api-key`). |
 
 2.  **Generate Trust Token**:
     Run this command to generate a secure random token. Add the output to your `.env` file as `FIVE9_TRUST_TOKEN`.

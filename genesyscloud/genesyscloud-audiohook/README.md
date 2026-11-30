@@ -8,11 +8,23 @@ The AudioHook WebSocket interceptor enforces authentication on the WebSocket han
 
 | Variable | Description | Requirement |
 | :--- | :--- | :--- |
-| `API_KEY` (or `AUDIOHOOK_API_KEY`) | Shared API key validated against `X-API-KEY` header. | At least one of `API_KEY` or `CLIENT_SECRET` required |
-| `CLIENT_SECRET` (or `AUDIOHOOK_CLIENT_SECRET`) | Base64-encoded client secret used to verify RFC 9421 HMAC-SHA256 signatures (`Signature-Input` / `Signature`). | Optional (Recommended) |
+| `API_KEY` (or `AUDIOHOOK_API_KEY`) | Shared API key validated against `X-API-KEY` header. Stored in Secret Manager (`API_KEY_SECRET_NAME`, default `audiohook-api-key`) on deploy. | At least one of `API_KEY` or `CLIENT_SECRET` required |
+| `CLIENT_SECRET` (or `AUDIOHOOK_CLIENT_SECRET`) | Base64-encoded client secret used to verify RFC 9421 HMAC-SHA256 signatures (`Signature-Input` / `Signature`). Stored in Secret Manager (`CLIENT_SECRET_NAME`, default `audiohook-client-secret`) on deploy. | Optional (Recommended) |
 
 * **Fail-Closed Enforcement**: If neither `API_KEY` nor `CLIENT_SECRET` is configured, incoming WebSocket connections are rejected with close code `1008 (Policy Violation)`.
 * **RFC 9421 Hardened Mode**: When `CLIENT_SECRET` is configured, incoming handshakes must include valid RFC 9421 HTTP Message Signatures computed over request components (`@request-target`, `audiohook-*`, `x-api-key`). Unauthorized or forged requests are rejected with WebSocket close code `1008 (Policy Violation)`.
+
+## Deployer IAM Roles
+
+The GCP account running `deploy.sh` needs `roles/owner` or the following predefined roles:
+
+* Project IAM Admin (`roles/resourcemanager.projectIamAdmin`)
+* Service Usage Admin (`roles/serviceusage.serviceUsageAdmin`)
+* Service Account Admin (`roles/iam.serviceAccountAdmin`) and Service Account User (`roles/iam.serviceAccountUser`)
+* Secret Manager Admin (`roles/secretmanager.admin`)
+* Cloud Run Admin (`roles/run.admin`)
+* Cloud Build Editor (`roles/cloudbuild.builds.editor`), Artifact Registry Administrator (`roles/artifactregistry.admin`), and Storage Admin (`roles/storage.admin`)
+* Cloud Memorystore Redis Viewer (`roles/redis.viewer`, or `roles/redis.admin`)
 
 ## Production settings for the Audiohook connector
 
