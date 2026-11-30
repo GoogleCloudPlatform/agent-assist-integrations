@@ -19,6 +19,8 @@ FEATURES					:= $(shell echo $(FEATURES) | tr -d "'\"")
 
 FIVE9_TRUST_TOKEN			:= $(shell echo $(FIVE9_TRUST_TOKEN) | tr -d "'\"")
 FIVE9_API_KEY				:= $(shell echo $(FIVE9_API_KEY) | tr -d "'\"")
+FIVE9_TRUST_TOKEN_SECRET_NAME := $(shell echo $(FIVE9_TRUST_TOKEN_SECRET_NAME) | tr -d "'\"")
+FIVE9_API_KEY_SECRET_NAME	:= $(shell echo $(FIVE9_API_KEY_SECRET_NAME) | tr -d "'\"")
 
 # OS Detection
 OS := $(shell uname -s)
@@ -151,13 +153,13 @@ deploy: ## Deploy both services sequentially
 deploy-grpc: ## Deploy gRPC Service
 	@if [ -z "$(CONVERSATION_PROFILE_NAME)" ]; then echo "Error: CONVERSATION_PROFILE_NAME missing"; exit 1; fi
 	@echo "$(GREEN)Starting gRPC Deployment...$(RESET)"
+	@SECRETS=$$(bash ./prepare-secrets.sh "$(GRPC_SERVICE_NAME)" optional) && \
 	gcloud run deploy $(GRPC_SERVICE_NAME) \
 		--source ./mediastream-grpc \
 		--use-http2 \
 		--set-env-vars CONVERSATION_PROFILE_NAME="$(CONVERSATION_PROFILE_NAME)" \
-		--set-env-vars FIVE9_TRUST_TOKEN="$(FIVE9_TRUST_TOKEN)" \
-		--set-env-vars FIVE9_API_KEY="$(FIVE9_API_KEY)" \
 		--set-env-vars PROJECT_ID="$(PROJECT_ID)" \
+		--set-secrets="$$SECRETS" \
 		--allow-unauthenticated \
 		--timeout 3600 \
 		--region $(REGION) \
@@ -165,9 +167,10 @@ deploy-grpc: ## Deploy gRPC Service
 
 deploy-http: ## Deploy HTTP Service
 	@echo "$(BLUE)Starting HTTP Deployment...$(RESET)"
-	@CONNECTOR_SERVICE_NAME=$$(grep CONNECTOR_SERVICE_NAME ../../.env | cut -d '=' -f2 | tr -d "'"); \
-	UI_CONNECTOR_URL=$$(gcloud run services describe $$CONNECTOR_SERVICE_NAME --platform managed --region $(REGION) --format 'value(status.url)'); \
-	echo "UI Connector URL: $$UI_CONNECTOR_URL"; \
+	@SECRETS=$$(bash ./prepare-secrets.sh "$(HTTP_SERVICE_NAME)" required) && \
+	CONNECTOR_SERVICE_NAME=$$(grep CONNECTOR_SERVICE_NAME ../../.env | cut -d '=' -f2 | tr -d "'") && \
+	UI_CONNECTOR_URL=$$(gcloud run services describe $$CONNECTOR_SERVICE_NAME --platform managed --region $(REGION) --format 'value(status.url)') && \
+	echo "UI Connector URL: $$UI_CONNECTOR_URL" && \
 	gcloud run deploy $(HTTP_SERVICE_NAME) \
 		--source ./mediastream-http \
 		--no-use-http2 \
@@ -175,8 +178,7 @@ deploy-http: ## Deploy HTTP Service
 		--set-env-vars CONVERSATION_PROFILE_NAME="$(CONVERSATION_PROFILE_NAME)" \
 		--set-env-vars "^:^FEATURES=$(FEATURES)" \
 		--set-env-vars UI_CONNECTOR_URL="$$UI_CONNECTOR_URL" \
-		--set-env-vars FIVE9_TRUST_TOKEN="$(FIVE9_TRUST_TOKEN)" \
-		--set-env-vars FIVE9_API_KEY="$(FIVE9_API_KEY)" \
+		--set-secrets="$$SECRETS" \
 		--allow-unauthenticated \
 		--region $(REGION) \
 		--project $(PROJECT_ID)
