@@ -44,31 +44,47 @@ fi
 sync_secret() {
   local secret_name="$1"
   local secret_value="$2"
-  local ver_name
+  local err ver_name latest_ver_name latest_ver existing_val
 
-  if [[ -n "$secret_value" ]]; then
-    if ! gcloud secrets describe "$secret_name" --project="$PROJECT_ID" >/dev/null 2>&1; then
-      gcloud secrets create "$secret_name" \
-        --project="$PROJECT_ID" \
-        --replication-policy=user-managed \
-        --locations="$REGION" \
-        --quiet >/dev/null
+  if ! err=$(gcloud secrets describe "$secret_name" --project="$PROJECT_ID" 2>&1 >/dev/null); then
+    if [[ "$err" != *"NOT_FOUND"* ]]; then
+      echo "$err" >&2
+      return 1
     fi
-    ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
+    if [[ -z "$secret_value" ]]; then
+      return 0
+    fi
+    gcloud secrets create "$secret_name" \
       --project="$PROJECT_ID" \
-      --data-file=- \
-      --format="value(name)") || exit 1
-    printf '%s' "${ver_name##*/}"
-    return 0
+      --replication-policy=user-managed \
+      --locations="$REGION" \
+      --quiet >/dev/null || return 1
   fi
 
-  ver_name=$(gcloud secrets versions list "$secret_name" \
+  latest_ver_name=$(gcloud secrets versions list "$secret_name" \
     --project="$PROJECT_ID" \
     --filter="state=ENABLED" \
     --sort-by="~createTime" \
     --limit=1 \
-    --format="value(name)" 2>/dev/null || true)
-  printf '%s' "${ver_name##*/}"
+    --format="value(name)") || return 1
+  latest_ver="${latest_ver_name##*/}"
+
+  if [[ -n "$secret_value" ]]; then
+    if [[ -n "$latest_ver" ]] && \
+       existing_val=$(gcloud secrets versions access "$latest_ver" --secret="$secret_name" --project="$PROJECT_ID" 2>/dev/null && printf x) && \
+       [[ "$existing_val" == "${secret_value}x" ]]; then
+      printf '%s' "$latest_ver"
+      return 0
+    fi
+    ver_name=$(printf '%s' "$secret_value" | gcloud secrets versions add "$secret_name" \
+      --project="$PROJECT_ID" \
+      --data-file=- \
+      --format="value(name)") || return 1
+    printf '%s' "${ver_name##*/}"
+    return 0
+  fi
+
+  printf '%s' "$latest_ver"
 }
 
 secrets=()
