@@ -175,11 +175,34 @@ class TestDialogflowAPI(unittest.TestCase):
 
     def test_analyze_text_content(self):
         api = dialogflow_api.DialogflowAPI()
+        dialogflow_api.dialogflow.TextInput.reset_mock()
         api.analyze_text_content(
             'projects/p/locations/global/conversations/c/participants/p1',
             '[CONTEXT FOR SUMMARIZATION ONLY]',
         )
-        api.participants_client.analyze_content.assert_called_once()
+        dialogflow_api.dialogflow.TextInput.assert_called_with(
+            text='[CONTEXT FOR SUMMARIZATION ONLY]',
+            language_code=dialogflow_api.config.language_code,
+        )
+        api.analyze_text_content(
+            'projects/p/locations/global/conversations/c/participants/p1',
+            '[CONTEXT FOR SUMMARIZATION ONLY]',
+            language_code='ja-JP',
+        )
+        dialogflow_api.dialogflow.TextInput.assert_called_with(
+            text='[CONTEXT FOR SUMMARIZATION ONLY]',
+            language_code='ja-JP',
+        )
+        api.analyze_text_content(
+            'projects/p/locations/global/conversations/c/participants/p1',
+            '[CONTEXT FOR SUMMARIZATION ONLY]',
+            language_code='   ',
+        )
+        dialogflow_api.dialogflow.TextInput.assert_called_with(
+            text='[CONTEXT FOR SUMMARIZATION ONLY]',
+            language_code=dialogflow_api.config.language_code,
+        )
+        self.assertEqual(api.participants_client.analyze_content.call_count, 3)
 
     def test_get_redis_tls_kwargs_progressive_upgrade(self):
         import ssl

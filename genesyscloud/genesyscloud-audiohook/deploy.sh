@@ -158,6 +158,26 @@ if [ "${#SECRETS[@]}" -gt 0 ]; then
   AUDIOHOOK_SECRET_FLAGS=(--set-secrets="$(IFS=,; echo "${SECRETS[*]}")")
 fi
 
+GKA_RUN_ARGS=()
+if [[ -z "${GCP_PROJECT_NUMBER:-}" && -n "${GCP_PROJECT_ID:-}" ]]; then
+  GCP_PROJECT_NUMBER=$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)' 2>/dev/null || true)
+fi
+if [[ "${GCP_PROJECT_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "GCP_PROJECT_NUMBER=${GCP_PROJECT_NUMBER}")
+fi
+if [[ -n "${DATASTORE_ID:-}" ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "DATASTORE_ID=${DATASTORE_ID}")
+fi
+if [[ -n "${DATASTORE_LOCATION:-}" ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "DATASTORE_LOCATION=${DATASTORE_LOCATION}")
+fi
+if [[ -n "${LANGUAGE_CODE:-}" ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "LANGUAGE_CODE=${LANGUAGE_CODE}")
+fi
+if [[ -n "${DEFAULT_LOB:-}" ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "DEFAULT_LOB=${DEFAULT_LOB}")
+fi
+
 # Cloud Run settings for long-lived Audiohook websockets:
 # --timeout 3600: Cloud Run request timeout (maximum). Each call is one
 #   websocket request, so this is the maximum call duration.
@@ -190,4 +210,5 @@ gcloud run deploy $VOICE_INTERCEPTOR_SERVICE\
   --set-env-vars UI_CONNECTOR=$UI_CONNECTOR \
   --set-env-vars REDISPORT=$REDISPORT \
   --set-env-vars REDISHOST=$REDISHOST \
-  "${REDIS_TLS_RUN_ARGS[@]}"
+  "${REDIS_TLS_RUN_ARGS[@]}" \
+  "${GKA_RUN_ARGS[@]}"
