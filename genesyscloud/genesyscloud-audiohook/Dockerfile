@@ -50,4 +50,4 @@ COPY . ./
 # (--timeout 3600 in deploy.sh), not by this value.
 ENV GUNICORN_THREADS=10
 ENV GUNICORN_TIMEOUT=60
-CMD exec gunicorn --bind :$PORT --workers 1 --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT main:app
+CMD exec gunicorn --no-control-socket --bind :$PORT --workers 1 --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT main:app

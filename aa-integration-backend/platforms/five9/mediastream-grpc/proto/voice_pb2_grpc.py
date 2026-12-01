@@ -5,7 +5,7 @@ import warnings
 
 import voice_pb2 as voice__pb2
 
-GRPC_GENERATED_VERSION = '1.78.0'
+GRPC_GENERATED_VERSION = '1.86.0'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -25,7 +25,7 @@ if _version_not_supported:
     )
 
 
-class VoiceStub(object):
+class VoiceStub:
     """Service to stream live voice of a participant in a call.
     """
 
@@ -42,7 +42,7 @@ class VoiceStub(object):
                 _registered_method=True)
 
 
-class VoiceServicer(object):
+class VoiceServicer:
     """Service to stream live voice of a participant in a call.
     """
 
@@ -70,7 +70,7 @@ def add_VoiceServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Voice(object):
+class Voice:
     """Service to stream live voice of a participant in a call.
     """
 
