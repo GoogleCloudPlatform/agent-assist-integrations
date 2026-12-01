@@ -23,6 +23,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -136,12 +137,96 @@ def _webchannel_chunk(*frames) -> bytes:
     return f"{_utf16_len(payload)}\n{payload}".encode("utf-8")
 
 
+def _generate_redis_tls_assets(
+    tls_dir: Path,) -> tuple[Path, Path, Path, Path, str]:
+    """Generates ephemeral CA/server TLS certs and AUTH password for Redis."""
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        raise unittest.SkipTest(
+            "openssl CLI required to configure Redis TLS 1.2+ for tests.")
+
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    ca_cnf = tls_dir / "ca.cnf"
+    ca_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = IntegrationTestRedisCA\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n",
+        encoding="utf-8",
+    )
+    ca_key = tls_dir / "ca.key"
+    ca_crt = tls_dir / "ca.crt"
+    subprocess.run(
+        [
+            openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout",
+            str(ca_key), "-out",
+            str(ca_crt), "-days", "1", "-config",
+            str(ca_cnf)
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    server_key = tls_dir / "server.key"
+    server_csr = tls_dir / "server.csr"
+    server_crt = tls_dir / "server.crt"
+    ext_cnf = tls_dir / "ext.cnf"
+    ext_cnf.write_text(
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        "extendedKeyUsage=serverAuth\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            openssl_bin, "req", "-newkey", "rsa:2048", "-nodes", "-keyout",
+            str(server_key), "-out",
+            str(server_csr), "-subj", "/CN=127.0.0.1"
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    subprocess.run(
+        [
+            openssl_bin, "x509", "-req", "-in",
+            str(server_csr), "-CA",
+            str(ca_crt), "-CAkey",
+            str(ca_key), "-CAcreateserial", "-out",
+            str(server_crt), "-days", "1", "-extfile",
+            str(ext_cnf)
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    password = secrets.token_urlsafe(24)
+    password_path = tls_dir / "redis_password"
+    password_path.write_text(f"{password}\n", encoding="utf-8")
+
+    for path in (ca_crt, server_crt, server_key, password_path):
+        os.chmod(path, 0o644)
+
+    return ca_crt, server_crt, server_key, password_path, password
+
+
 class _RedisFixture:
-    """Provides a real Redis endpoint via env var, local binary, or Docker."""
+    """Provides a real TLS 1.2+ + AUTH Redis endpoint for integration tests."""
 
     def __init__(self):
         self.host = "127.0.0.1"
         self.port = 0
+        self.ca_cert_path: Path | None = None
+        self.password_path: Path | None = None
+        self._tls_temp_dir: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen | None = None
         self._docker_container: str | None = None
 
@@ -157,6 +242,19 @@ class _RedisFixture:
 
         self.port = _find_free_port()
         redis_bin = shutil.which("redis-server")
+        docker_bin = shutil.which("docker")
+        if not redis_bin and not docker_bin:
+            raise unittest.SkipTest(
+                "Real Redis unavailable (install redis-server, docker, "
+                "or set INTEGRATION_REDIS_HOST/INTEGRATION_REDIS_PORT).")
+
+        self._tls_temp_dir = tempfile.TemporaryDirectory()
+        tls_dir = Path(self._tls_temp_dir.name)
+        ca_crt, server_crt, server_key, password_path, password = (
+            _generate_redis_tls_assets(tls_dir))
+        self.ca_cert_path = ca_crt
+        self.password_path = password_path
+
         if redis_bin:
             self._proc = subprocess.Popen(
                 [
@@ -164,7 +262,21 @@ class _RedisFixture:
                     "--bind",
                     "127.0.0.1",
                     "--port",
+                    "0",
+                    "--tls-port",
                     str(self.port),
+                    "--tls-cert-file",
+                    str(server_crt),
+                    "--tls-key-file",
+                    str(server_key),
+                    "--tls-ca-cert-file",
+                    str(ca_crt),
+                    "--tls-auth-clients",
+                    "no",
+                    "--tls-protocols",
+                    "TLSv1.2 TLSv1.3",
+                    "--requirepass",
+                    password,
                     "--save",
                     "",
                     "--appendonly",
@@ -178,32 +290,50 @@ class _RedisFixture:
             _wait_for_port(self.host, self.port, timeout=10.0)
             return
 
-        docker_bin = shutil.which("docker")
-        if docker_bin:
-            name = f"aa-integration-redis-{self.port}"
-            subprocess.run(
-                [
-                    docker_bin,
-                    "run",
-                    "-d",
-                    "--rm",
-                    "--name",
-                    name,
-                    "-p",
-                    f"127.0.0.1:{self.port}:6379",
-                    "redis:7-alpine",
-                ],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self._docker_container = name
-            _wait_for_port(self.host, self.port, timeout=20.0)
-            return
-
-        raise unittest.SkipTest(
-            "Real Redis unavailable (install redis-server, docker, "
-            "or set INTEGRATION_REDIS_HOST/INTEGRATION_REDIS_PORT).")
+        name = f"aa-integration-redis-{self.port}"
+        subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                name,
+                "-p",
+                f"127.0.0.1:{self.port}:6379",
+                "-v",
+                f"{tls_dir}:/tls:ro",
+                "redis:7-alpine",
+                "redis-server",
+                "--port",
+                "0",
+                "--tls-port",
+                "6379",
+                "--tls-cert-file",
+                "/tls/server.crt",
+                "--tls-key-file",
+                "/tls/server.key",
+                "--tls-ca-cert-file",
+                "/tls/ca.crt",
+                "--tls-auth-clients",
+                "no",
+                "--tls-protocols",
+                "TLSv1.2 TLSv1.3",
+                "--requirepass",
+                password,
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--loglevel",
+                "warning",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._docker_container = name
+        _wait_for_port(self.host, self.port, timeout=20.0)
 
     def stop(self) -> None:
         """Stops any Redis server spawned by this fixture."""
@@ -215,6 +345,8 @@ class _RedisFixture:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+        if self._tls_temp_dir is not None:
+            self._tls_temp_dir.cleanup()
 
 
 class TestCoreBackendRealProtocol(unittest.TestCase):
@@ -255,8 +387,19 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
         cls.ui_url = f"http://127.0.0.1:{ui_port}"
         cls.pubsub_url = f"http://127.0.0.1:{pubsub_port}"
 
+        redis_env: dict[str, str] = {}
+        if cls.redis_fixture.ca_cert_path is not None:
+            redis_env["REDIS_CA_CERT_PATH"] = str(
+                cls.redis_fixture.ca_cert_path)
+            redis_env["REDIS_CA_CERT_PEM"] = ""
+        if cls.redis_fixture.password_path is not None:
+            redis_env["REDIS_PASSWORD_PATH"] = str(
+                cls.redis_fixture.password_path)
+            redis_env["REDIS_PASSWORD"] = ""
+
         ui_env = {
             **os.environ,
+            **redis_env,
             "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path),
             "GCP_PROJECT_ID": "integration-test-project",
             "REDISHOST": cls.redis_fixture.host,
@@ -292,6 +435,7 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
 
         pubsub_env = {
             **os.environ,
+            **redis_env,
             "GCP_PROJECT_ID": "integration-test-project",
             "REDISHOST": cls.redis_fixture.host,
             "REDISPORT": str(cls.redis_fixture.port),

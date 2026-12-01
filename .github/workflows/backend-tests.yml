@@ -27,16 +27,6 @@ jobs:
   test-core-backend:
     name: Run Core Backend Unit & Integration Tests
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
 
     steps:
       - name: Checkout Code
@@ -79,8 +69,5 @@ jobs:
           python -m pytest -v aa-integration-backend/cloud-pubsub-interceptor/unit_test.py
 
       - name: Run Core Backend Real-Protocol Integration Tests
-        env:
-          INTEGRATION_REDIS_HOST: 127.0.0.1
-          INTEGRATION_REDIS_PORT: "6379"
         run: |
           python -m pytest -v aa-integration-backend/tests/integration_test.py
