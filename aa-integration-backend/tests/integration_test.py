@@ -23,8 +23,10 @@ import base64
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ import unittest
 from unittest import mock
 
 from aiohttp import web
+import redis
 import requests
 import socketio
 
@@ -136,12 +139,156 @@ def _webchannel_chunk(*frames) -> bytes:
     return f"{_utf16_len(payload)}\n{payload}".encode("utf-8")
 
 
+def _generate_redis_tls_assets(
+    tls_dir: Path,) -> tuple[Path, Path, Path, Path, str]:
+    """Generates ephemeral CA/server TLS certs and AUTH password for Redis."""
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        raise unittest.SkipTest(
+            "openssl CLI required to configure Redis TLS 1.2+ for tests.")
+
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    ca_cnf = tls_dir / "ca.cnf"
+    ca_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = IntegrationTestRedisCA\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n",
+        encoding="utf-8",
+    )
+    ca_key = tls_dir / "ca.key"
+    ca_crt = tls_dir / "ca.crt"
+    subprocess.run(
+        [
+            openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout",
+            str(ca_key), "-out",
+            str(ca_crt), "-days", "1", "-config",
+            str(ca_cnf)
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    server_key = tls_dir / "server.key"
+    server_csr = tls_dir / "server.csr"
+    server_crt = tls_dir / "server.crt"
+    ext_cnf = tls_dir / "ext.cnf"
+    ext_cnf.write_text(
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        "extendedKeyUsage=serverAuth\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            openssl_bin, "req", "-newkey", "rsa:2048", "-nodes", "-keyout",
+            str(server_key), "-out",
+            str(server_csr), "-subj", "/CN=127.0.0.1"
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    subprocess.run(
+        [
+            openssl_bin, "x509", "-req", "-in",
+            str(server_csr), "-CA",
+            str(ca_crt), "-CAkey",
+            str(ca_key), "-CAcreateserial", "-out",
+            str(server_crt), "-days", "1", "-extfile",
+            str(ext_cnf)
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    password = secrets.token_urlsafe(24)
+    password_path = tls_dir / "redis_password"
+    password_path.write_text(f"{password}\n", encoding="utf-8")
+
+    for path in (ca_crt, server_crt, server_key, password_path):
+        os.chmod(path, 0o644)
+    os.chmod(tls_dir, 0o755)
+
+    return ca_crt, server_crt, server_key, password_path, password
+
+
+def _wait_for_redis_ready(
+    host: str,
+    port: int,
+    ca_cert_path: Path,
+    password: str,
+    timeout: float = 20.0,
+    proc: subprocess.Popen | None = None,
+    docker_container: str | None = None,
+) -> None:
+    """Polls until Redis responds to TLS 1.2+ + AUTH PING."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    client = redis.StrictRedis(
+        host=host,
+        port=port,
+        ssl=True,
+        ssl_cert_reqs="required",
+        ssl_min_version=ssl.TLSVersion.TLSv1_2,
+        ssl_ca_certs=str(ca_cert_path),
+        password=password,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+    )
+    try:
+        while time.monotonic() < deadline:
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"redis-server exited prematurely with code "
+                    f"{proc.returncode} before {host}:{port} became ready.")
+            if docker_container is not None:
+                ps = subprocess.run(
+                    ["docker", "ps", "-q", "-f", f"name=^{docker_container}$"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if not ps.stdout.strip():
+                    logs = subprocess.run(
+                        ["docker", "logs", docker_container],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    raise RuntimeError(
+                        f"Redis container {docker_container} exited "
+                        f"prematurely:\n{logs.stdout}\n{logs.stderr}")
+            try:
+                if client.ping():
+                    return
+            except (OSError, redis.exceptions.RedisError) as exc:
+                last_err = exc
+            time.sleep(0.15)
+    finally:
+        client.close()
+    raise TimeoutError(
+        f"Timed out waiting for TLS Redis at {host}:{port} (last error: "
+        f"{last_err})")
+
+
 class _RedisFixture:
-    """Provides a real Redis endpoint via env var, local binary, or Docker."""
+    """Provides a real TLS 1.2+ + AUTH Redis endpoint for integration tests."""
 
     def __init__(self):
         self.host = "127.0.0.1"
         self.port = 0
+        self.ca_cert_path: Path | None = None
+        self.password_path: Path | None = None
+        self._tls_temp_dir: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen | None = None
         self._docker_container: str | None = None
 
@@ -157,6 +304,19 @@ class _RedisFixture:
 
         self.port = _find_free_port()
         redis_bin = shutil.which("redis-server")
+        docker_bin = shutil.which("docker")
+        if not redis_bin and not docker_bin:
+            raise unittest.SkipTest(
+                "Real Redis unavailable (install redis-server, docker, "
+                "or set INTEGRATION_REDIS_HOST/INTEGRATION_REDIS_PORT).")
+
+        self._tls_temp_dir = tempfile.TemporaryDirectory()
+        tls_dir = Path(self._tls_temp_dir.name)
+        ca_crt, server_crt, server_key, password_path, password = (
+            _generate_redis_tls_assets(tls_dir))
+        self.ca_cert_path = ca_crt
+        self.password_path = password_path
+
         if redis_bin:
             self._proc = subprocess.Popen(
                 [
@@ -164,7 +324,21 @@ class _RedisFixture:
                     "--bind",
                     "127.0.0.1",
                     "--port",
+                    "0",
+                    "--tls-port",
                     str(self.port),
+                    "--tls-cert-file",
+                    str(server_crt),
+                    "--tls-key-file",
+                    str(server_key),
+                    "--tls-ca-cert-file",
+                    str(ca_crt),
+                    "--tls-auth-clients",
+                    "no",
+                    "--tls-protocols",
+                    "TLSv1.2 TLSv1.3",
+                    "--requirepass",
+                    password,
                     "--save",
                     "",
                     "--appendonly",
@@ -175,35 +349,74 @@ class _RedisFixture:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            _wait_for_port(self.host, self.port, timeout=10.0)
+            try:
+                _wait_for_redis_ready(
+                    self.host,
+                    self.port,
+                    ca_crt,
+                    password,
+                    timeout=10.0,
+                    proc=self._proc,
+                )
+            except Exception:
+                self.stop()
+                raise
             return
 
-        docker_bin = shutil.which("docker")
-        if docker_bin:
-            name = f"aa-integration-redis-{self.port}"
-            subprocess.run(
-                [
-                    docker_bin,
-                    "run",
-                    "-d",
-                    "--rm",
-                    "--name",
-                    name,
-                    "-p",
-                    f"127.0.0.1:{self.port}:6379",
-                    "redis:7-alpine",
-                ],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+        name = f"aa-integration-redis-{self.port}"
+        subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "-d",
+                "--name",
+                name,
+                "-p",
+                f"127.0.0.1:{self.port}:6379",
+                "-v",
+                f"{tls_dir}:/tls:ro",
+                "redis:7-alpine",
+                "redis-server",
+                "--port",
+                "0",
+                "--tls-port",
+                "6379",
+                "--tls-cert-file",
+                "/tls/server.crt",
+                "--tls-key-file",
+                "/tls/server.key",
+                "--tls-ca-cert-file",
+                "/tls/ca.crt",
+                "--tls-auth-clients",
+                "no",
+                "--tls-protocols",
+                "TLSv1.2 TLSv1.3",
+                "--requirepass",
+                password,
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--loglevel",
+                "warning",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._docker_container = name
+        try:
+            _wait_for_redis_ready(
+                self.host,
+                self.port,
+                ca_crt,
+                password,
+                timeout=20.0,
+                docker_container=name,
             )
-            self._docker_container = name
-            _wait_for_port(self.host, self.port, timeout=20.0)
-            return
-
-        raise unittest.SkipTest(
-            "Real Redis unavailable (install redis-server, docker, "
-            "or set INTEGRATION_REDIS_HOST/INTEGRATION_REDIS_PORT).")
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """Stops any Redis server spawned by this fixture."""
@@ -215,6 +428,8 @@ class _RedisFixture:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+        if self._tls_temp_dir is not None:
+            self._tls_temp_dir.cleanup()
 
 
 class TestCoreBackendRealProtocol(unittest.TestCase):
@@ -255,8 +470,19 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
         cls.ui_url = f"http://127.0.0.1:{ui_port}"
         cls.pubsub_url = f"http://127.0.0.1:{pubsub_port}"
 
+        redis_env: dict[str, str] = {}
+        if cls.redis_fixture.ca_cert_path is not None:
+            redis_env["REDIS_CA_CERT_PATH"] = str(
+                cls.redis_fixture.ca_cert_path)
+            redis_env["REDIS_CA_CERT_PEM"] = ""
+        if cls.redis_fixture.password_path is not None:
+            redis_env["REDIS_PASSWORD_PATH"] = str(
+                cls.redis_fixture.password_path)
+            redis_env["REDIS_PASSWORD"] = ""
+
         ui_env = {
             **os.environ,
+            **redis_env,
             "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path),
             "GCP_PROJECT_ID": "integration-test-project",
             "REDISHOST": cls.redis_fixture.host,
@@ -292,6 +518,7 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
 
         pubsub_env = {
             **os.environ,
+            **redis_env,
             "GCP_PROJECT_ID": "integration-test-project",
             "REDISHOST": cls.redis_fixture.host,
             "REDISPORT": str(cls.redis_fixture.port),

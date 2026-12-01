@@ -31,6 +31,8 @@ NETWORK_NAME="${RUN_ID}-net"
 REDIS_CONTAINER="${RUN_ID}-redis"
 TMP_DIR="$(mktemp -d)"
 ADC_FILE="${TMP_DIR}/adc.json"
+REDIS_TLS_DIR="${TMP_DIR}/redis-tls"
+REDIS_PASSWORD_FILE="${TMP_DIR}/redis_password"
 printf '{"type":"authorized_user","client_id":"smoke-test","client_secret":"smoke-test","refresh_token":"smoke-test","quota_project_id":"smoke-test-project"}\n' > "$ADC_FILE"
 chmod 644 "$ADC_FILE"
 
@@ -55,11 +57,54 @@ trap cleanup EXIT
 
 ensure_redis() {
   if [ "$NETWORK_CREATED" = false ]; then
+    mkdir -p "$REDIS_TLS_DIR"
+    cat > "${REDIS_TLS_DIR}/ca.cnf" << 'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = DockerSmokeRedisCA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout "${REDIS_TLS_DIR}/ca.key" \
+      -out "${REDIS_TLS_DIR}/ca.crt" \
+      -days 1 -config "${REDIS_TLS_DIR}/ca.cnf" >/dev/null 2>&1
+    openssl req -newkey rsa:2048 -nodes \
+      -keyout "${REDIS_TLS_DIR}/server.key" \
+      -out "${REDIS_TLS_DIR}/server.csr" \
+      -subj "/CN=${REDIS_CONTAINER}" >/dev/null 2>&1
+    printf "subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" \
+      "$REDIS_CONTAINER" > "${REDIS_TLS_DIR}/ext.cnf"
+    openssl x509 -req -in "${REDIS_TLS_DIR}/server.csr" \
+      -CA "${REDIS_TLS_DIR}/ca.crt" -CAkey "${REDIS_TLS_DIR}/ca.key" \
+      -CAcreateserial -out "${REDIS_TLS_DIR}/server.crt" \
+      -days 1 -extfile "${REDIS_TLS_DIR}/ext.cnf" >/dev/null 2>&1
+
+    local redis_password
+    redis_password="$(openssl rand -hex 24)"
+    printf '%s\n' "$redis_password" > "$REDIS_PASSWORD_FILE"
+    chmod 755 "$REDIS_TLS_DIR"
+    chmod 644 "${REDIS_TLS_DIR}/ca.crt" "${REDIS_TLS_DIR}/server.crt" \
+      "${REDIS_TLS_DIR}/server.key" "$REDIS_PASSWORD_FILE"
+
     docker network create "$NETWORK_NAME" >/dev/null
     NETWORK_CREATED=true
     docker run -d --name "$REDIS_CONTAINER" --network "$NETWORK_NAME" \
-      redis:7-alpine >/dev/null
-    echo "Started temporary Redis container ($REDIS_CONTAINER)"
+      -v "${REDIS_TLS_DIR}:/tls:ro" \
+      redis:7-alpine \
+      redis-server --port 0 --tls-port 6379 \
+        --tls-cert-file /tls/server.crt \
+        --tls-key-file /tls/server.key \
+        --tls-ca-cert-file /tls/ca.crt \
+        --tls-auth-clients no \
+        --tls-protocols "TLSv1.2 TLSv1.3" \
+        --requirepass "$redis_password" >/dev/null
+    echo "Started temporary TLS+AUTH Redis container ($REDIS_CONTAINER)"
   fi
 }
 
@@ -143,11 +188,15 @@ smoke_ui_connector() {
     -p "127.0.0.1:${port}:8080" \
     -v "${secret_file}:/secret/jwt_secret_key:ro" \
     -v "${ADC_FILE}:/tmp/adc.json:ro" \
+    -v "${REDIS_TLS_DIR}/ca.crt:/secret/redis/redis_ca_cert.pem:ro" \
+    -v "${REDIS_PASSWORD_FILE}:/secret/redis-auth/redis_password:ro" \
     -e PORT=8080 \
     -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json \
     -e GCP_PROJECT_ID=smoke-test-project \
     -e REDISHOST="$REDIS_CONTAINER" \
     -e REDISPORT=6379 \
+    -e REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    -e REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
     -e AUTH_OPTION=Skip \
     -e LOGGING_FILE=/tmp/ui-connector.log \
     "$img" >/dev/null
@@ -170,10 +219,14 @@ smoke_cloud_pubsub_interceptor() {
   CONTAINERS+=("$name")
   docker run -d --name "$name" --network "$NETWORK_NAME" \
     -p "127.0.0.1:${port}:8080" \
+    -v "${REDIS_TLS_DIR}/ca.crt:/secret/redis/redis_ca_cert.pem:ro" \
+    -v "${REDIS_PASSWORD_FILE}:/secret/redis-auth/redis_password:ro" \
     -e PORT=8080 \
     -e GCP_PROJECT_ID=smoke-test-project \
     -e REDISHOST="$REDIS_CONTAINER" \
     -e REDISPORT=6379 \
+    -e REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    -e REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
     -e LOGGING_FILE=/tmp/pubsub.log \
     "$img" >/dev/null
 
@@ -241,6 +294,8 @@ smoke_genesyscloud_audiohook() {
   docker run -d --name "$name" --network "$NETWORK_NAME" \
     -p "127.0.0.1:${port}:8080" \
     -v "${ADC_FILE}:/tmp/adc.json:ro" \
+    -v "${REDIS_TLS_DIR}/ca.crt:/secret/redis/redis_ca_cert.pem:ro" \
+    -v "${REDIS_PASSWORD_FILE}:/secret/redis-auth/redis_password:ro" \
     -e PORT=8080 \
     -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json \
     -e API_KEY=smoke-api-key \
@@ -249,6 +304,8 @@ smoke_genesyscloud_audiohook() {
     -e UI_CONNECTOR=http://127.0.0.1:9 \
     -e REDISHOST="$REDIS_CONTAINER" \
     -e REDISPORT=6379 \
+    -e REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    -e REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
     "$img" >/dev/null
 
   wait_for_http "http://127.0.0.1:${port}/healthz" 200 "$name"

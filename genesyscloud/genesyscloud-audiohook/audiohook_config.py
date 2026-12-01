@@ -35,6 +35,10 @@ class AudiohookConfig:
     ui_connector_endpoint: str
     redis_host: str
     redis_port: Optional[int]
+    redis_ca_cert_path: str = field(default='/secret/redis/redis_ca_cert.pem')
+    redis_ca_cert_pem: str = field(default='')
+    redis_password_path: str = field(default='/secret/redis-auth/redis_password')
+    redis_password: str = field(default='')
     api_key: Optional[str] = field(default=None)
     client_secret: Optional[str] = field(default=None)
     log_level: str = field(default='INFO')
@@ -84,5 +88,11 @@ config = AudiohookConfig(
     ui_connector_endpoint=os.environ.get("UI_CONNECTOR"),
     redis_host=os.environ.get('REDISHOST'),
     redis_port=int(redis_port_env) if redis_port_env is not None else None,
+    redis_ca_cert_path=(os.environ.get('REDIS_CA_CERT_PATH')
+                        or '/secret/redis/redis_ca_cert.pem'),
+    redis_ca_cert_pem=os.environ.get('REDIS_CA_CERT_PEM', ''),
+    redis_password_path=(os.environ.get('REDIS_PASSWORD_PATH')
+                         or '/secret/redis-auth/redis_password'),
+    redis_password=os.environ.get('REDIS_PASSWORD', ''),
     log_level=os.environ.get('LOG_LEVEL', 'INFO')
 )

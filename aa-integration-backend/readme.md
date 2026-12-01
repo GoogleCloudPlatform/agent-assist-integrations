@@ -614,10 +614,13 @@ To limit the origins that can access your service, please change the value of `c
 
 ### Memorystore for Redis Setup
 
-1. Create a Redis instance in the same region as your Cloud Run services.
+1. Create a Redis instance in the same region as your Cloud Run services with in-transit encryption (TLS 1.2+, port `6378`) and Memorystore AUTH enabled.
 
     ```bash
-    gcloud redis instances create $REDIS_INSTANCE_ID --size=5 --region=$SERVICE_REGION
+    # SERVER_AUTHENTICATION must be set at instance creation time (port 6378)
+    gcloud redis instances create $REDIS_INSTANCE_ID --size=5 --region=$SERVICE_REGION \
+      --transit-encryption-mode=SERVER_AUTHENTICATION \
+      --enable-auth
     ```
 
 2. (Optional) You can connect to a Redis instance from Cloud Run by using [Direct Egress or Serverless VPC Access](https://cloud.google.com/memorystore/docs/redis/connect-redis-instance-cloud-run). If you choose Serverless VPC Access, you'll need to create a Serverless VPC Access connector. See this [guide](https://cloud.google.com/run/docs/configuring/connecting-vpc#create-connector) if more instructions are needed.
@@ -633,6 +636,36 @@ To limit the origins that can access your service, please change the value of `c
     ```
 
 Please note the IP Address and port number of your Redis instance as environment variables `REDIS_HOST` and `REDIS_PORT`.
+
+3. Memorystore Server CA Certificate & AUTH Secret Setup:
+
+   > [!IMPORTANT]
+   > **Creation-Time Prerequisite:** Cloud Memorystore for Redis only supports enabling in-transit encryption (`--transit-encryption-mode=SERVER_AUTHENTICATION`) at **instance creation time** — it cannot be toggled on an existing instance in place. TLS-enabled instances listen on port **`6378`**, and all Redis-connected Cloud Run services (`ui-connector`, `cloud-pubsub-interceptor`, and `genesyscloud-audiohook` if used) verify the Memorystore Server CA and authenticate with Memorystore AUTH.
+
+   * `deploy.sh` and `terraform/` automatically provision the Memorystore instance with `SERVER_AUTHENTICATION` and `--enable-auth`, export `serverCaCerts[].cert` and the generated `authString` to Secret Manager, grant `roles/secretmanager.secretAccessor` to both `ui-connector` and `cloud-pubsub-interceptor`, mount `/secret/redis/redis_ca_cert.pem` and `/secret/redis-auth/redis_password` in separate subdirectories, and set `REDIS_CA_CERT_PATH` and `REDIS_PASSWORD_PATH`.
+   * For manual or CI/CD deployments, export both into Secret Manager and mount them (or pass env vars) on each service:
+     ```bash
+     # Server CA bundle (when transit encryption is SERVER_AUTHENTICATION)
+     gcloud redis instances describe $REDIS_INSTANCE_ID \
+       --region=$SERVICE_REGION \
+       --format='value[separator="\n"](serverCaCerts[].cert)' > server-ca.pem
+
+     gcloud secrets create $REDIS_CA_CERT_SECRET_NAME \
+       --data-file=server-ca.pem \
+       --replication-policy=user-managed \
+       --locations=$SERVICE_REGION
+
+     # Redis AUTH string (when Redis AUTH is enabled)
+     gcloud redis instances get-auth-string $REDIS_INSTANCE_ID \
+       --region=$SERVICE_REGION \
+       --format='value(authString)' | tr -d '\n' | \
+     gcloud secrets create $REDIS_AUTH_SECRET_NAME \
+       --data-file=- \
+       --replication-policy=user-managed \
+       --locations=$SERVICE_REGION
+     ```
+     Then include `--update-secrets=/secret/redis/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest,/secret/redis-auth/redis_password=${REDIS_AUTH_SECRET_NAME}:latest` and `REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem,REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password` (or pass the cert/password via `REDIS_CA_CERT_PEM` / `REDIS_PASSWORD` if volume mounts are unavailable).
+   * To rotate Memorystore Server CA certificates before expiry, re-export `serverCaCerts[].cert`, run `gcloud secrets versions add $REDIS_CA_CERT_SECRET_NAME --data-file=server-ca.pem`, and deploy a new Cloud Run revision for all Redis-connected services.
 
 ### Deploy UI Connector Service
 
