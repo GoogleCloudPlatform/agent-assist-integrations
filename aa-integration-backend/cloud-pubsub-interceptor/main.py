@@ -14,9 +14,10 @@
 
 import logging
 import base64
+import json
 import os
 import redis
-import json
+import ssl
 from datetime import datetime
 
 from flask import Flask, request
@@ -26,9 +27,47 @@ from flask import Flask, request
 logging.basicConfig(filename=os.environ.get('LOGGING_FILE', '/var/log/test.log'), level=logging.INFO)
 app = Flask(__name__)
 
+def get_redis_tls_kwargs(ca_cert_path, ca_cert_pem):
+    """Returns TLS 1.2+ kwargs for redis.StrictRedis with Server CA check."""
+    tls_kwargs = {
+        'ssl': True,
+        'ssl_cert_reqs': 'required',
+        'ssl_min_version': ssl.TLSVersion.TLSv1_2,
+    }
+    if ca_cert_path and os.path.isfile(ca_cert_path):
+        tls_kwargs['ssl_ca_certs'] = ca_cert_path
+    elif ca_cert_pem:
+        tls_kwargs['ssl_ca_data'] = ca_cert_pem.replace('\\n', '\n')
+    else:
+        raise ValueError(
+            'Memorystore Server CA certificate not found. Mount the CA PEM at '
+            'REDIS_CA_CERT_PATH or set REDIS_CA_CERT_PEM.')
+    return tls_kwargs
+
+
+def get_redis_auth_kwargs(password_path, password):
+    """Returns AUTH kwargs for redis.StrictRedis from Secret Manager or env."""
+    if password_path and os.path.isfile(password_path):
+        with open(password_path, 'r', encoding='utf-8') as auth_file:
+            secret = auth_file.read().rstrip('\r\n')
+        if secret:
+            return {'password': secret}
+    if password:
+        return {'password': password}
+    raise ValueError(
+        'Redis AUTH password not found. Mount the password at '
+        'REDIS_PASSWORD_PATH or set REDIS_PASSWORD.')
+
+
 # Redis setup
 redis_host = os.environ.get('REDISHOST', 'localhost')
-redis_port = int(os.environ.get('REDISPORT', 6379))
+redis_port = int(os.environ.get('REDISPORT', 6378))
+redis_ca_cert_path = os.environ.get('REDIS_CA_CERT_PATH',
+                                    '/secret/redis/redis_ca_cert.pem')
+redis_ca_cert_pem = os.environ.get('REDIS_CA_CERT_PEM', '')
+redis_password_path = os.environ.get('REDIS_PASSWORD_PATH',
+                                     '/secret/redis-auth/redis_password')
+redis_password = os.environ.get('REDIS_PASSWORD', '')
 redis_client = redis.StrictRedis(
     host=redis_host, port=redis_port,
     health_check_interval=10,
@@ -36,7 +75,15 @@ redis_client = redis.StrictRedis(
     retry_on_timeout=True,
     socket_keepalive=True,
     retry=redis.retry.Retry(redis.backoff.ExponentialBackoff(cap=5, base=1), 5),
-    retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, redis.exceptions.ResponseError])
+    retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, redis.exceptions.ResponseError],
+    **get_redis_tls_kwargs(
+        redis_ca_cert_path,
+        redis_ca_cert_pem,
+    ),
+    **get_redis_auth_kwargs(
+        redis_password_path,
+        redis_password,
+    ))
 
 
 def get_conversation_name_without_location(conversation_name):
