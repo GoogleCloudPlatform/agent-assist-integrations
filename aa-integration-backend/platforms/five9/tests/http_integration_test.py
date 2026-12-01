@@ -27,6 +27,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -45,11 +46,34 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_for_http(url: str, timeout: float = 20.0) -> requests.Response:
+def _format_stderr_suffix(stderr_path: Path | None,
+                          max_chars: int = 4000) -> str:
+    """Formats a subprocess stderr tail suffix for failure messages."""
+    if stderr_path is None or not stderr_path.exists():
+        return ""
+    text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = "...\n" + text[-max_chars:]
+    return "\n" + text
+
+
+def _wait_for_http(
+    url: str,
+    timeout: float = 20.0,
+    proc: subprocess.Popen | None = None,
+    stderr_path: Path | None = None,
+) -> requests.Response:
     """Polls an HTTP endpoint until it returns a 2xx response."""
     deadline = time.monotonic() + timeout
     last_err = None
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Process exited prematurely with code {proc.returncode} "
+                f"before {url} became ready."
+                f"{_format_stderr_suffix(stderr_path)}")
         try:
             resp = requests.get(url, timeout=1.0)
             if 200 <= resp.status_code < 300:
@@ -57,7 +81,8 @@ def _wait_for_http(url: str, timeout: float = 20.0) -> requests.Response:
         except requests.RequestException as exc:
             last_err = exc
         time.sleep(0.15)
-    raise TimeoutError(f"Timed out waiting for {url} (last error: {last_err})")
+    raise TimeoutError(f"Timed out waiting for {url} (last error: {last_err})"
+                       f"{_format_stderr_suffix(stderr_path)}")
 
 
 def _terminate_process(proc: subprocess.Popen | None) -> None:
@@ -124,73 +149,81 @@ class TestFive9MediaStreamHttpSmoke(unittest.TestCase):
                 ("projects/p/locations/global/conversationProfiles/cp1"),
             "FEATURES": "SMART_REPLY",
         }
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "gunicorn",
-                "--no-control-socket",
-                "--bind",
-                f"127.0.0.1:{http_port}",
-                "--workers",
-                "1",
-                "--threads",
-                "4",
-                "--graceful-timeout",
-                "2",
-                "--timeout",
-                "0",
-                "main:app",
-            ],
-            cwd=str(HTTP_DIR),
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            health = _wait_for_http(f"{base_url}/", timeout=20.0)
-            self.assertEqual(health.status_code, 200)
-            self.assertIn("Five9 MediaStream HTTP Service Available",
-                          health.text)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            stderr_path = Path(tmp_dir) / "mediastream-http.stderr.log"
+            with open(stderr_path, "w", encoding="utf-8") as stderr_f:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "gunicorn",
+                        "--no-control-socket",
+                        "--bind",
+                        f"127.0.0.1:{http_port}",
+                        "--workers",
+                        "1",
+                        "--threads",
+                        "4",
+                        "--graceful-timeout",
+                        "2",
+                        "--timeout",
+                        "0",
+                        "main:app",
+                    ],
+                    cwd=str(HTTP_DIR),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_f,
+                )
+            try:
+                health = _wait_for_http(
+                    f"{base_url}/",
+                    timeout=20.0,
+                    proc=proc,
+                    stderr_path=stderr_path,
+                )
+                self.assertEqual(health.status_code, 200)
+                self.assertIn("Five9 MediaStream HTTP Service Available",
+                              health.text)
 
-            expected_sha = hashlib.sha256(
-                self.trust_token.encode("utf-8")).hexdigest()
-            cti_ok = requests.get(
-                f"{base_url}/cti-call-event-destination/",
-                headers={"x-api-key": self.api_key},
-                timeout=5.0,
-            )
-            self.assertEqual(cti_ok.status_code, 200)
-            self.assertEqual(cti_ok.json(), expected_sha)
+                expected_sha = hashlib.sha256(
+                    self.trust_token.encode("utf-8")).hexdigest()
+                cti_ok = requests.get(
+                    f"{base_url}/cti-call-event-destination/",
+                    headers={"x-api-key": self.api_key},
+                    timeout=5.0,
+                )
+                self.assertEqual(cti_ok.status_code, 200)
+                self.assertEqual(cti_ok.json(), expected_sha)
 
-            cti_bad = requests.get(
-                f"{base_url}/cti-call-event-destination/",
-                headers={"x-api-key": "wrong-key"},
-                timeout=5.0,
-            )
-            self.assertEqual(cti_bad.status_code, 401)
+                cti_bad = requests.get(
+                    f"{base_url}/cti-call-event-destination/",
+                    headers={"x-api-key": "wrong-key"},
+                    timeout=5.0,
+                )
+                self.assertEqual(cti_bad.status_code, 401)
 
-            page_unauth = requests.get(
-                f"{base_url}/agent-assist-ui-modules/",
-                timeout=5.0,
-            )
-            self.assertEqual(page_unauth.status_code, 401)
+                page_unauth = requests.get(
+                    f"{base_url}/agent-assist-ui-modules/",
+                    timeout=5.0,
+                )
+                self.assertEqual(page_unauth.status_code, 401)
 
-            page = requests.get(
-                f"{base_url}/agent-assist-ui-modules/",
-                headers={"x-api-key": self.api_key},
-                timeout=5.0,
-            )
-            self.assertEqual(page.status_code, 200)
-            self.assertIn("mock-jwt-from-ui-connector", page.text)
-            self.assertEqual(
-                received_auth_headers,
-                [f"Bearer {self.trust_token}"],
-            )
-        finally:
-            _terminate_process(proc)
-            mock_server.shutdown()
-            mock_server.server_close()
+                page = requests.get(
+                    f"{base_url}/agent-assist-ui-modules/",
+                    headers={"x-api-key": self.api_key},
+                    timeout=5.0,
+                )
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("mock-jwt-from-ui-connector", page.text)
+                self.assertEqual(
+                    received_auth_headers,
+                    [f"Bearer {self.trust_token}"],
+                )
+            finally:
+                _terminate_process(proc)
+                mock_server.shutdown()
+                mock_server.server_close()
 
 
 if __name__ == "__main__":

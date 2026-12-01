@@ -44,16 +44,41 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_for_port(host: str, port: int, timeout: float = 20.0) -> None:
-    """Polls until a TCP port accepts connections or raises TimeoutError."""
+def _format_stderr_suffix(stderr_path: Path | None,
+                          max_chars: int = 4000) -> str:
+    """Formats a subprocess stderr tail suffix for failure messages."""
+    if stderr_path is None or not stderr_path.exists():
+        return ""
+    text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = "...\n" + text[-max_chars:]
+    return "\n" + text
+
+
+def _wait_for_port(
+    host: str,
+    port: int,
+    timeout: float = 20.0,
+    proc: subprocess.Popen | None = None,
+    stderr_path: Path | None = None,
+) -> None:
+    """Polls until a TCP port accepts connections or raises an error."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Process exited prematurely with code {proc.returncode} "
+                f"before {host}:{port} became ready."
+                f"{_format_stderr_suffix(stderr_path)}")
         try:
             with socket.create_connection((host, port), timeout=0.5):
                 return
         except OSError:
             time.sleep(0.1)
-    raise TimeoutError(f"Timed out waiting for {host}:{port}")
+    raise TimeoutError(f"Timed out waiting for {host}:{port}"
+                       f"{_format_stderr_suffix(stderr_path)}")
 
 
 def _terminate_process(proc: subprocess.Popen | None) -> None:
@@ -93,15 +118,23 @@ class TestFive9MediaStreamGrpcSmoke(unittest.TestCase):
                 "PROJECT_ID": "integration-test-project",
                 "LOG_LEVEL": "WARNING",
             }
-            proc = subprocess.Popen(
-                [sys.executable, "main.py"],
-                cwd=str(GRPC_DIR),
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            stderr_path = Path(tmp_dir) / "mediastream-grpc.stderr.log"
+            with open(stderr_path, "w", encoding="utf-8") as stderr_f:
+                proc = subprocess.Popen(
+                    [sys.executable, "main.py"],
+                    cwd=str(GRPC_DIR),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_f,
+                )
             try:
-                _wait_for_port("127.0.0.1", port, timeout=20.0)
+                _wait_for_port(
+                    "127.0.0.1",
+                    port,
+                    timeout=20.0,
+                    proc=proc,
+                    stderr_path=stderr_path,
+                )
 
                 async def _list_services() -> list[str]:
                     async with grpc.aio.insecure_channel(

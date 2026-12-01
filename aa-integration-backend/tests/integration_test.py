@@ -49,25 +49,59 @@ def _find_free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_for_port(host: str, port: int, timeout: float = 20.0) -> None:
-    """Polls until a TCP port accepts connections or raises TimeoutError."""
+def _format_stderr_suffix(stderr_path: Path | None,
+                          max_chars: int = 4000) -> str:
+    """Formats a subprocess stderr tail suffix for failure messages."""
+    if stderr_path is None or not stderr_path.exists():
+        return ""
+    text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = "...\n" + text[-max_chars:]
+    return "\n" + text
+
+
+def _wait_for_port(
+    host: str,
+    port: int,
+    timeout: float = 20.0,
+    proc: subprocess.Popen | None = None,
+    stderr_path: Path | None = None,
+) -> None:
+    """Polls until a TCP port accepts connections or raises an error."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Process exited prematurely with code {proc.returncode} "
+                f"before {host}:{port} became ready."
+                f"{_format_stderr_suffix(stderr_path)}")
         try:
             with socket.create_connection((host, port), timeout=0.5):
                 return
         except OSError:
             time.sleep(0.1)
-    raise TimeoutError(f"Timed out waiting for {host}:{port}")
+    raise TimeoutError(f"Timed out waiting for {host}:{port}"
+                       f"{_format_stderr_suffix(stderr_path)}")
 
 
-def _wait_for_http(url: str,
-                   timeout: float = 20.0,
-                   allow_any: bool = False) -> None:
+def _wait_for_http(
+    url: str,
+    timeout: float = 20.0,
+    allow_any: bool = False,
+    proc: subprocess.Popen | None = None,
+    stderr_path: Path | None = None,
+) -> None:
     """Polls an HTTP endpoint until it returns a 2xx (or any) response."""
     deadline = time.monotonic() + timeout
     last_err = None
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Process exited prematurely with code {proc.returncode} "
+                f"before {url} became ready."
+                f"{_format_stderr_suffix(stderr_path)}")
         try:
             resp = requests.get(url, timeout=1.0)
             if allow_any or 200 <= resp.status_code < 300:
@@ -75,7 +109,8 @@ def _wait_for_http(url: str,
         except requests.RequestException as exc:
             last_err = exc
         time.sleep(0.15)
-    raise TimeoutError(f"Timed out waiting for {url} (last error: {last_err})")
+    raise TimeoutError(f"Timed out waiting for {url} (last error: {last_err})"
+                       f"{_format_stderr_suffix(stderr_path)}")
 
 
 def _terminate_process(proc: subprocess.Popen | None) -> None:
@@ -230,28 +265,30 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
             "JWT_SECRET_KEY_PATH": str(secret_path),
             "LOGGING_FILE": str(Path(cls.temp_dir.name) / "ui-connector.log"),
         }
-        cls.ui_proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "gunicorn",
-                "--bind",
-                f"127.0.0.1:{ui_port}",
-                "--workers",
-                "1",
-                "--threads",
-                "8",
-                "--graceful-timeout",
-                "2",
-                "--timeout",
-                "0",
-                "main:app",
-            ],
-            cwd=str(UI_CONNECTOR_DIR),
-            env=ui_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        ui_stderr = Path(cls.temp_dir.name) / "ui-connector.stderr.log"
+        with open(ui_stderr, "w", encoding="utf-8") as ui_stderr_f:
+            cls.ui_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "gunicorn",
+                    "--bind",
+                    f"127.0.0.1:{ui_port}",
+                    "--workers",
+                    "1",
+                    "--threads",
+                    "8",
+                    "--graceful-timeout",
+                    "2",
+                    "--timeout",
+                    "0",
+                    "main:app",
+                ],
+                cwd=str(UI_CONNECTOR_DIR),
+                env=ui_env,
+                stdout=subprocess.DEVNULL,
+                stderr=ui_stderr_f,
+            )
 
         pubsub_env = {
             **os.environ,
@@ -260,32 +297,45 @@ class TestCoreBackendRealProtocol(unittest.TestCase):
             "REDISPORT": str(cls.redis_fixture.port),
             "LOGGING_FILE": str(Path(cls.temp_dir.name) / "pubsub.log"),
         }
-        cls.pubsub_proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "gunicorn",
-                "--bind",
-                f"127.0.0.1:{pubsub_port}",
-                "--workers",
-                "1",
-                "--threads",
-                "4",
-                "--graceful-timeout",
-                "2",
-                "--timeout",
-                "0",
-                "main:app",
-            ],
-            cwd=str(PUBSUB_DIR),
-            env=pubsub_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        pubsub_stderr = Path(cls.temp_dir.name) / "pubsub.stderr.log"
+        with open(pubsub_stderr, "w", encoding="utf-8") as pubsub_stderr_f:
+            cls.pubsub_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "gunicorn",
+                    "--bind",
+                    f"127.0.0.1:{pubsub_port}",
+                    "--workers",
+                    "1",
+                    "--threads",
+                    "4",
+                    "--graceful-timeout",
+                    "2",
+                    "--timeout",
+                    "0",
+                    "main:app",
+                ],
+                cwd=str(PUBSUB_DIR),
+                env=pubsub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=pubsub_stderr_f,
+            )
 
         try:
-            _wait_for_http(f"{cls.ui_url}/status", timeout=30.0)
-            _wait_for_http(f"{cls.pubsub_url}/", timeout=30.0, allow_any=True)
+            _wait_for_http(
+                f"{cls.ui_url}/status",
+                timeout=30.0,
+                proc=cls.ui_proc,
+                stderr_path=ui_stderr,
+            )
+            _wait_for_http(
+                f"{cls.pubsub_url}/",
+                timeout=30.0,
+                allow_any=True,
+                proc=cls.pubsub_proc,
+                stderr_path=pubsub_stderr,
+            )
         except Exception:
             cls.tearDownClass()
             raise
@@ -498,8 +548,9 @@ class TestWebChannelRealAiohttpProtocol(unittest.TestCase):
         # pylint: enable=import-outside-toplevel
 
         forwarded_requests: list[str] = []
+        received_aids: list[str] = []
         get_attempts = {"count": 0}
-        frame1_sent = asyncio.Event()
+        post_received = threading.Event()
 
         async def _handle_channel(request: web.Request) -> web.StreamResponse:
             mode = request.query.get("MODE")
@@ -512,6 +563,7 @@ class TestWebChannelRealAiohttpProtocol(unittest.TestCase):
             if request.method == "POST":
                 body = await request.text()
                 forwarded_requests.append(body)
+                post_received.set()
                 return web.Response(text="ok")
 
             if request.method == "GET":
@@ -526,11 +578,10 @@ class TestWebChannelRealAiohttpProtocol(unittest.TestCase):
                                 "is_final": False
                             }]
                         ]))
-                    frame1_sent.set()
                     await resp.write_eof()
                     return resp
                 if get_attempts["count"] == 2:
-                    assert request.query.get("AID") == "1"
+                    received_aids.append(request.query.get("AID", ""))
                     await resp.write(
                         _webchannel_chunk([
                             2, [{
@@ -600,6 +651,11 @@ class TestWebChannelRealAiohttpProtocol(unittest.TestCase):
                 f"Expected 2 frames; got responses={responses}, "
                 f"errors={errors}",
             )
+            self.assertTrue(
+                post_received.wait(timeout=5.0),
+                f"Expected forward POST; got forwarded_requests="
+                f"{forwarded_requests}, errors={errors}",
+            )
         finally:
             client.close(reason="integration_test_done")
             loop = server_loop_holder.get("loop")
@@ -609,6 +665,7 @@ class TestWebChannelRealAiohttpProtocol(unittest.TestCase):
             server_thread.join(timeout=5.0)
 
         self.assertEqual(errors, [])
+        self.assertIn("1", received_aids)
         self.assertEqual(
             responses,
             [

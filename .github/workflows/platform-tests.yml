@@ -82,24 +82,26 @@ jobs:
         env:
           PROJECT_ID: test-project
         run: |
-          python -m venv /tmp/venv-five9-grpc
-          /tmp/venv-five9-grpc/bin/pip install --upgrade pip
-          /tmp/venv-five9-grpc/bin/pip install -r aa-integration-backend/platforms/five9/mediastream-grpc/requirements.txt pytest pytest-asyncio
+          venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/venv-five9-grpc.XXXXXX")"
+          trap 'rm -rf "$venv_dir"' EXIT
+          python -m venv "$venv_dir"
+          "$venv_dir/bin/pip" install --upgrade pip
+          "$venv_dir/bin/pip" install -r aa-integration-backend/platforms/five9/mediastream-grpc/requirements.txt pytest pytest-asyncio
           PYTHONPATH=aa-integration-backend/platforms/five9/mediastream-grpc \
-            /tmp/venv-five9-grpc/bin/pytest -v \
+            "$venv_dir/bin/pytest" -v \
             aa-integration-backend/platforms/five9/mediastream-grpc/test/
-          /tmp/venv-five9-grpc/bin/pytest -v \
+          "$venv_dir/bin/pytest" -v \
             aa-integration-backend/platforms/five9/tests/grpc_integration_test.py
-          rm -rf /tmp/venv-five9-grpc
 
       - name: Run Five9 MediaStream HTTP Real-Protocol Integration Tests
         if: needs.changes.outputs.five9-http == 'true' || github.event_name == 'workflow_dispatch'
         run: |
-          python -m venv /tmp/venv-five9-http
-          /tmp/venv-five9-http/bin/pip install --upgrade pip
-          /tmp/venv-five9-http/bin/pip install -r aa-integration-backend/platforms/five9/mediastream-http/requirements.txt pytest
-          /tmp/venv-five9-http/bin/pytest -v aa-integration-backend/platforms/five9/tests/http_integration_test.py
-          rm -rf /tmp/venv-five9-http
+          venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/venv-five9-http.XXXXXX")"
+          trap 'rm -rf "$venv_dir"' EXIT
+          python -m venv "$venv_dir"
+          "$venv_dir/bin/pip" install --upgrade pip
+          "$venv_dir/bin/pip" install -r aa-integration-backend/platforms/five9/mediastream-http/requirements.txt pytest
+          "$venv_dir/bin/pytest" -v aa-integration-backend/platforms/five9/tests/http_integration_test.py
 
   test-salesforce-lwc:
     name: Run Salesforce LWC Unit Tests

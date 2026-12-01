@@ -138,6 +138,7 @@ smoke_ui_connector() {
   docker build -t "$img" "$REPO_ROOT/aa-integration-backend/ui-connector"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" --network "$NETWORK_NAME" \
     -p "127.0.0.1:${port}:8080" \
     -v "${secret_file}:/secret/jwt_secret_key:ro" \
@@ -150,7 +151,6 @@ smoke_ui_connector() {
     -e AUTH_OPTION=Skip \
     -e LOGGING_FILE=/tmp/ui-connector.log \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_http "http://127.0.0.1:${port}/status" 200 "$name"
   echo "PASS: ui-connector (/status -> 200)"
@@ -167,6 +167,7 @@ smoke_cloud_pubsub_interceptor() {
   docker build -t "$img" "$REPO_ROOT/aa-integration-backend/cloud-pubsub-interceptor"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" --network "$NETWORK_NAME" \
     -p "127.0.0.1:${port}:8080" \
     -e PORT=8080 \
@@ -175,7 +176,6 @@ smoke_cloud_pubsub_interceptor() {
     -e REDISPORT=6379 \
     -e LOGGING_FILE=/tmp/pubsub.log \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_http "http://127.0.0.1:${port}/conversation-lifecycle-event" 204 "$name" POST '{}'
   echo "PASS: cloud-pubsub-interceptor (POST /conversation-lifecycle-event -> 204)"
@@ -191,6 +191,7 @@ smoke_five9_grpc() {
   docker build -t "$img" "$REPO_ROOT/aa-integration-backend/platforms/five9/mediastream-grpc"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" \
     -p "127.0.0.1:${port}:8080" \
     -v "${ADC_FILE}:/tmp/adc.json:ro" \
@@ -198,7 +199,6 @@ smoke_five9_grpc() {
     -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json \
     -e PROJECT_ID=smoke-test-project \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_grpc_h2 "$port" "$name"
   echo "PASS: five9-grpc (gRPC HTTP/2 SETTINGS on :8080)"
@@ -214,13 +214,13 @@ smoke_five9_http() {
   docker build -t "$img" "$REPO_ROOT/aa-integration-backend/platforms/five9/mediastream-http"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" \
     -p "127.0.0.1:${port}:8080" \
     -e PORT=8080 \
     -e FIVE9_TRUST_TOKEN=smoke-trust-token \
     -e FIVE9_API_KEY=smoke-api-key \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_http "http://127.0.0.1:${port}/" 200 "$name"
   echo "PASS: five9-http (/ -> 200)"
@@ -237,6 +237,7 @@ smoke_genesyscloud_audiohook() {
   docker build -t "$img" "$REPO_ROOT/genesyscloud/genesyscloud-audiohook"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" --network "$NETWORK_NAME" \
     -p "127.0.0.1:${port}:8080" \
     -v "${ADC_FILE}:/tmp/adc.json:ro" \
@@ -249,7 +250,6 @@ smoke_genesyscloud_audiohook() {
     -e REDISHOST="$REDIS_CONTAINER" \
     -e REDISPORT=6379 \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_http "http://127.0.0.1:${port}/healthz" 200 "$name"
   echo "PASS: genesyscloud-audiohook (/healthz -> 200)"
@@ -265,13 +265,13 @@ smoke_genesyscloud_frontend() {
   docker build -t "$img" "$REPO_ROOT/genesyscloud/frontend"
   IMAGES+=("$img")
 
+  CONTAINERS+=("$name")
   docker run -d --name "$name" \
     -p "127.0.0.1:${port}:8080" \
     -e PORT=8080 \
     -e APPLICATION_SERVER_URL="http://127.0.0.1:${port}" \
     -e PROXY_SERVER=http://127.0.0.1:9 \
     "$img" >/dev/null
-  CONTAINERS+=("$name")
 
   wait_for_http "http://127.0.0.1:${port}/ping" 200 "$name"
   echo "PASS: genesyscloud-frontend (/ping -> 200)"
