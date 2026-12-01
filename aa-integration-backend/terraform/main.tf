@@ -25,7 +25,7 @@ resource "google_project_service" "gcp_services" {
   service  = each.key
   # Do not disable serives when the Terraform resource is destroyed.
   disable_dependent_services = false
-  disable_on_destroy = false
+  disable_on_destroy         = false
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------
@@ -34,8 +34,8 @@ resource "google_project_service" "gcp_services" {
 
 # Create service account for UI Connector service runtime.
 resource "google_service_account" "connector_service_account" {
-  project    = var.gcp_project_id
-  account_id = var.connector_service_account_name
+  project                      = var.gcp_project_id
+  account_id                   = var.connector_service_account_name
   create_ignore_already_exists = true
 }
 
@@ -49,8 +49,8 @@ resource "google_project_iam_binding" "connector_service_account" {
 
 # Create service account for Cloud Pub/Sub Interceptor service runtime.
 resource "google_service_account" "interceptor_service_account" {
-  project    = var.gcp_project_id
-  account_id = var.interceptor_service_account_name
+  project                      = var.gcp_project_id
+  account_id                   = var.interceptor_service_account_name
   create_ignore_already_exists = true
 }
 
@@ -92,10 +92,74 @@ resource "google_secret_manager_secret_version" "default" {
 
 # Create a Redis instance in the same region as your Cloud Run services.
 resource "google_redis_instance" "aa_integration_redis_instance" {
-  project        = var.gcp_project_id
-  name           = var.redis_instance_id
-  memory_size_gb = 5
-  region         = var.service_region
+  project                 = var.gcp_project_id
+  name                    = var.redis_instance_id
+  memory_size_gb          = 5
+  region                  = var.service_region
+  transit_encryption_mode = "SERVER_AUTHENTICATION"
+  auth_enabled            = true
+}
+
+resource "google_secret_manager_secret" "redis_ca_cert" {
+  project   = var.gcp_project_id
+  secret_id = var.redis_ca_cert_secret_name
+  replication {
+    user_managed {
+      replicas {
+        location = var.service_region
+      }
+    }
+  }
+}
+
+resource "google_secret_manager_secret_version" "redis_ca_cert" {
+  secret      = google_secret_manager_secret.redis_ca_cert.name
+  secret_data = join("\n", [for c in google_redis_instance.aa_integration_redis_instance.server_ca_certs : c.cert])
+}
+
+resource "google_secret_manager_secret_iam_member" "connector_redis_ca_cert_accessor" {
+  project   = var.gcp_project_id
+  secret_id = google_secret_manager_secret.redis_ca_cert.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.connector_service_account.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "interceptor_redis_ca_cert_accessor" {
+  project   = var.gcp_project_id
+  secret_id = google_secret_manager_secret.redis_ca_cert.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.interceptor_service_account.email}"
+}
+
+resource "google_secret_manager_secret" "redis_auth" {
+  project   = var.gcp_project_id
+  secret_id = var.redis_auth_secret_name
+  replication {
+    user_managed {
+      replicas {
+        location = var.service_region
+      }
+    }
+  }
+}
+
+resource "google_secret_manager_secret_version" "redis_auth" {
+  secret      = google_secret_manager_secret.redis_auth.name
+  secret_data = google_redis_instance.aa_integration_redis_instance.auth_string
+}
+
+resource "google_secret_manager_secret_iam_member" "connector_redis_auth_accessor" {
+  project   = var.gcp_project_id
+  secret_id = google_secret_manager_secret.redis_auth.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.connector_service_account.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "interceptor_redis_auth_accessor" {
+  project   = var.gcp_project_id
+  secret_id = google_secret_manager_secret.redis_auth.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.interceptor_service_account.email}"
 }
 
 # Create a Serverless VPC Access connector with a custom IP range.
@@ -131,11 +195,41 @@ resource "google_cloud_run_v2_service" "ui_connector" {
         }
       }
     }
+    volumes {
+      name = "redis-ca-cert-volume"
+      secret {
+        secret = google_secret_manager_secret.redis_ca_cert.secret_id
+        items {
+          version = "latest"
+          path    = "redis_ca_cert.pem"
+          mode    = 0 # use default 0444
+        }
+      }
+    }
+    volumes {
+      name = "redis-auth-volume"
+      secret {
+        secret = google_secret_manager_secret.redis_auth.secret_id
+        items {
+          version = "latest"
+          path    = "redis_password"
+          mode    = 0 # use default 0444
+        }
+      }
+    }
     containers {
       image = var.ui_connector_docker_image
       volume_mounts {
         name       = "my-service-volume"
         mount_path = "/secret"
+      }
+      volume_mounts {
+        name       = "redis-ca-cert-volume"
+        mount_path = "/secret/redis"
+      }
+      volume_mounts {
+        name       = "redis-auth-volume"
+        mount_path = "/secret/redis-auth"
       }
       env {
         name  = "REDISHOST"
@@ -144,6 +238,14 @@ resource "google_cloud_run_v2_service" "ui_connector" {
       env {
         name  = "REDISPORT"
         value = google_redis_instance.aa_integration_redis_instance.port
+      }
+      env {
+        name  = "REDIS_CA_CERT_PATH"
+        value = "/secret/redis/redis_ca_cert.pem"
+      }
+      env {
+        name  = "REDIS_PASSWORD_PATH"
+        value = "/secret/redis-auth/redis_password"
       }
       env {
         name  = "GCP_PROJECT_ID"
@@ -169,6 +271,15 @@ resource "google_cloud_run_v2_service" "ui_connector" {
       egress = "PRIVATE_RANGES_ONLY"
     }
   }
+
+  depends_on = [
+    google_project_iam_binding.connector_service_account,
+    google_secret_manager_secret_version.default,
+    google_secret_manager_secret_version.redis_ca_cert,
+    google_secret_manager_secret_iam_member.connector_redis_ca_cert_accessor,
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.connector_redis_auth_accessor,
+  ]
 }
 
 resource "google_cloud_run_service_iam_binding" "ui_connector_invoker_binding" {
@@ -194,8 +305,38 @@ resource "google_cloud_run_v2_service" "cloud_pubsub_interceptor" {
   ingress      = "INGRESS_TRAFFIC_INTERNAL_ONLY"
 
   template {
+    volumes {
+      name = "redis-ca-cert-volume"
+      secret {
+        secret = google_secret_manager_secret.redis_ca_cert.secret_id
+        items {
+          version = "latest"
+          path    = "redis_ca_cert.pem"
+          mode    = 0 # use default 0444
+        }
+      }
+    }
+    volumes {
+      name = "redis-auth-volume"
+      secret {
+        secret = google_secret_manager_secret.redis_auth.secret_id
+        items {
+          version = "latest"
+          path    = "redis_password"
+          mode    = 0 # use default 0444
+        }
+      }
+    }
     containers {
       image = var.cloud_pubsub_interceptor_docker_image
+      volume_mounts {
+        name       = "redis-ca-cert-volume"
+        mount_path = "/secret/redis"
+      }
+      volume_mounts {
+        name       = "redis-auth-volume"
+        mount_path = "/secret/redis-auth"
+      }
       env {
         name  = "REDISHOST"
         value = google_redis_instance.aa_integration_redis_instance.host
@@ -203,6 +344,14 @@ resource "google_cloud_run_v2_service" "cloud_pubsub_interceptor" {
       env {
         name  = "REDISPORT"
         value = google_redis_instance.aa_integration_redis_instance.port
+      }
+      env {
+        name  = "REDIS_CA_CERT_PATH"
+        value = "/secret/redis/redis_ca_cert.pem"
+      }
+      env {
+        name  = "REDIS_PASSWORD_PATH"
+        value = "/secret/redis-auth/redis_password"
       }
     }
     service_account = google_service_account.interceptor_service_account.email
@@ -219,6 +368,14 @@ resource "google_cloud_run_v2_service" "cloud_pubsub_interceptor" {
       egress = "ALL_TRAFFIC"
     }
   }
+
+  depends_on = [
+    google_project_iam_binding.interceptor_service_account,
+    google_secret_manager_secret_version.redis_ca_cert,
+    google_secret_manager_secret_iam_member.interceptor_redis_ca_cert_accessor,
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.interceptor_redis_auth_accessor,
+  ]
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------
@@ -227,9 +384,9 @@ resource "google_cloud_run_v2_service" "cloud_pubsub_interceptor" {
 
 # Create a service account to represent the Pub/Sub subscription identity.
 resource "google_service_account" "pubsub_service_account" {
-  project      = var.gcp_project_id
-  account_id   = var.cloud_run_pubsub_invoker_name
-  display_name = "Cloud Run Pub/Sub Invoker"
+  project                      = var.gcp_project_id
+  account_id                   = var.cloud_run_pubsub_invoker_name
+  display_name                 = "Cloud Run Pub/Sub Invoker"
   create_ignore_already_exists = true
 }
 

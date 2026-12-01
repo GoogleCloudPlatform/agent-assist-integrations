@@ -20,7 +20,13 @@ GCP_PROJECT_ID = os.environ['GCP_PROJECT_ID']
 
 # Set up the connection with Redis database
 REDIS_HOST = os.environ.get('REDISHOST', 'localhost')
-REDIS_PORT = int(os.environ.get('REDISPORT', 6379))
+REDIS_PORT = int(os.environ.get('REDISPORT', 6378))
+REDIS_CA_CERT_PATH = os.environ.get('REDIS_CA_CERT_PATH',
+                                    '/secret/redis/redis_ca_cert.pem')
+REDIS_CA_CERT_PEM = os.environ.get('REDIS_CA_CERT_PEM', '')
+REDIS_PASSWORD_PATH = os.environ.get('REDIS_PASSWORD_PATH',
+                                     '/secret/redis-auth/redis_password')
+REDIS_PASSWORD = os.environ.get('REDIS_PASSWORD', '')
 
 # TTL for the conversation -> UI Connector instances routing set in Redis.
 # Refreshed on every join-conversation. Must exceed the maximum WebSocket

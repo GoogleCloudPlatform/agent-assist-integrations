@@ -44,3 +44,10 @@ for the whole call. When running on Cloud Run:
   open.
 * Size `--min-instances` / `--max-instances` from the expected number of
   concurrent calls divided by the concurrency, and load test at peak.
+
+## Redis TLS & AUTH
+
+Memorystore for Redis in-transit encryption (TLS 1.2+) and AUTH are required and always enabled:
+* **TLS (`SERVER_AUTHENTICATION`):** `REDISPORT` must point to the Memorystore TLS port (`6378`), and the Memorystore instance must be created with `--transit-encryption-mode=SERVER_AUTHENTICATION`. Mount the Memorystore Server CA PEM bundle from Secret Manager at `REDIS_CA_CERT_PATH` (default `/secret/redis/redis_ca_cert.pem`), or supply it via `REDIS_CA_CERT_PEM`.
+* **AUTH (`--enable-auth`):** Memorystore AUTH must be enabled on the instance (`--enable-auth`). Mount the AUTH string from Secret Manager at `REDIS_PASSWORD_PATH` (default `/secret/redis-auth/redis_password`), or supply it via `REDIS_PASSWORD` (e.g. from Secret Manager env injection).
+* `deploy.sh` mounts both Secret Manager secrets (`REDIS_CA_CERT_SECRET_NAME` and `REDIS_AUTH_SECRET_NAME`) and sets `REDIS_CA_CERT_PATH` and `REDIS_PASSWORD_PATH`.

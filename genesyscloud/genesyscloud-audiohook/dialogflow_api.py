@@ -17,7 +17,9 @@ dialogflow_v2beta1 API version
 Reference: https://cloud.google.com/python/docs/reference/dialogflow/latest/google.cloud.dialogflow_v2beta1
 """
 import logging
+import os
 import re
+import ssl
 import time
 
 import google.auth
@@ -39,6 +41,44 @@ STREAMING_RETRY_INITIAL_BACKOFF_SECONDS = 1.0
 STREAMING_RETRY_MAX_BACKOFF_SECONDS = 30.0
 LOCATION_ID_REGEX = r"^projects\/[^/]+\/locations\/([^/]+)"
 
+def get_redis_tls_kwargs(
+    ca_cert_path: str,
+    ca_cert_pem: str,
+) -> dict:
+    """Returns TLS 1.2+ kwargs for redis.StrictRedis with Server CA check."""
+    tls_kwargs = {
+        "ssl": True,
+        "ssl_cert_reqs": "required",
+        "ssl_min_version": ssl.TLSVersion.TLSv1_2,
+    }
+    if ca_cert_path and os.path.isfile(ca_cert_path):
+        tls_kwargs["ssl_ca_certs"] = ca_cert_path
+    elif ca_cert_pem:
+        tls_kwargs["ssl_ca_data"] = ca_cert_pem.replace("\\n", "\n")
+    else:
+        raise ValueError(
+            "Memorystore Server CA certificate not found. Mount the CA PEM at "
+            "REDIS_CA_CERT_PATH or set REDIS_CA_CERT_PEM.")
+    return tls_kwargs
+
+
+def get_redis_auth_kwargs(
+    password_path: str,
+    password: str,
+) -> dict:
+    """Returns AUTH kwargs for redis.StrictRedis from Secret Manager or env."""
+    if password_path and os.path.isfile(password_path):
+        with open(password_path, "r", encoding="utf-8") as auth_file:
+            secret = auth_file.read().rstrip("\r\n")
+        if secret:
+            return {"password": secret}
+    if password:
+        return {"password": password}
+    raise ValueError(
+        "Redis AUTH password not found. Mount the password at "
+        "REDIS_PASSWORD_PATH or set REDIS_PASSWORD.")
+
+
 credentials, project = google.auth.default()
 # Initialize redis client with retry strategy for connection resilience
 redis_client = redis.StrictRedis(
@@ -54,7 +94,15 @@ redis_client = redis.StrictRedis(
             redis.exceptions.TimeoutError,
             redis.exceptions.ResponseError
         )
-    )
+    ),
+    **get_redis_tls_kwargs(
+        config.redis_ca_cert_path,
+        config.redis_ca_cert_pem,
+    ),
+    **get_redis_auth_kwargs(
+        config.redis_password_path,
+        config.redis_password,
+    ),
 )
 
 try:

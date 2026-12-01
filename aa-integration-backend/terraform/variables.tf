@@ -82,6 +82,18 @@ variable "redis_instance_id" {
   default = "aa-integration-redis"
 }
 
+variable "redis_ca_cert_secret_name" {
+  description = "Secret Manager secret ID storing the Memorystore Redis Server CA PEM bundle."
+  type        = string
+  default     = "aa-integration-redis-ca-cert"
+}
+
+variable "redis_auth_secret_name" {
+  description = "Secret Manager secret ID storing the Memorystore Redis AUTH string."
+  type        = string
+  default     = "aa-integration-redis-auth"
+}
+
 # Configurations for Cloud Run services.
 variable "connector_service_account_name" {
   default = "ui-connector"
