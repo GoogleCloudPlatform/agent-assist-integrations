@@ -17,6 +17,7 @@ call Agent Assist backend
 """
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Thread
@@ -31,7 +32,7 @@ from simple_websocket import ConnectionClosed, Server
 
 from audio_stream import Stream
 from audiohook import DEFAULT_CONVERSATION_ID, AudioHook
-from audiohook_config import config
+from audiohook_config import config, get_project_number
 from auth import verify_signature
 from dialogflow_api import (DialogflowAPI, await_redis, create_conversation_name,
                             store_conversation_mapping, find_participant_by_role, location_id, project)
@@ -94,6 +95,31 @@ def resolve_queue_config(parameters: dict) -> dict:
 
 
 _DATE_FORMAT = "%Y/%m/%d"
+_DEFAULT_LOB = "default"
+_MULTI_REGION_DATASTORE_LOCATIONS = ("global", "us", "eu")
+
+
+def resolve_effective_language_code(conversation_profile) -> str:
+    """Resolves the BCP-47 language code for context ingestion and text turns.
+
+    Dialogflow validates ingestedContextReferences.languageCode against the
+    ConversationProfile language (failing with INGESTION_STATUS_LANGUAGE_MISMATCH
+    on e.g. 'ja' vs 'ja-JP') and ignores Chirp auto-detect 'auto'. Prefer the
+    profile's language_code or stt_config.language_code before falling back to
+    config.language_code.
+    """
+    profile_lang = getattr(conversation_profile, "language_code", None)
+    if isinstance(profile_lang, str):
+        cleaned = profile_lang.strip()
+        if cleaned and cleaned.lower() != "auto":
+            return cleaned
+    stt_cfg = getattr(conversation_profile, "stt_config", None)
+    stt_lang = getattr(stt_cfg, "language_code", None)
+    if isinstance(stt_lang, str):
+        cleaned = stt_lang.strip()
+        if cleaned and cleaned.lower() != "auto":
+            return cleaned
+    return (config.language_code or "").strip()
 
 
 def build_summarization_context_banner(lob: str) -> str:
@@ -109,30 +135,124 @@ def build_summarization_context_banner(lob: str) -> str:
     )
 
 
-def build_datastore_name() -> str:
-    """Returns the full Vertex AI Search data store resource name for PGKA."""
-    if config.datastore_id.startswith("projects/"):
-        return config.datastore_id
-    datastore_location = config.datastore_location or location_id
-    return (
-        f"projects/{config.project_id}/locations/{datastore_location}"
-        f"/collections/default_collection/dataStores/{config.datastore_id}"
-    )
+def _dedupe_project_datastore_uris(
+    suffix: str, project_candidates: tuple[Optional[str], ...]
+) -> list[str]:
+    """Builds deduplicated data store URIs for each non-empty project identifier."""
+    uris: list[str] = []
+    for proj_val in project_candidates:
+        cleaned = str(proj_val).strip() if proj_val else ""
+        if not cleaned:
+            continue
+        uri = f"projects/{cleaned}{suffix}"
+        if uri not in uris:
+            uris.append(uri)
+    return uris
 
 
-def build_gka_search_context_references(lob: str) -> tuple[str, dict]:
-    """Builds the gka_search_config context reference that filters the shared
-    PGKA data store by lob. Returns (lob_filter, context_references).
+def _resolve_full_datastore_uris(
+    raw_ds: str, proj_num: Optional[str], eff_proj: str
+) -> list[str]:
+    """Resolves a full projects/.../dataStores/... URI, preserving cross-project paths."""
+    match = re.fullmatch(r"projects/([^/\s]+)(/locations/.+)", raw_ds)
+    if not match:
+        return [raw_ds]
+    orig_proj, suffix = match.group(1), match.group(2)
+    local_projects = {p for p in (eff_proj, proj_num) if p}
+    if orig_proj not in local_projects:
+        return [raw_ds]
+    return _dedupe_project_datastore_uris(suffix, (proj_num, orig_proj, eff_proj))
+
+
+def _resolve_datastore_location() -> str:
+    """Returns explicit DATASTORE_LOCATION, multi-region location_id, or 'global'."""
+    if config.datastore_location and str(config.datastore_location).strip():
+        return str(config.datastore_location).strip()
+    if location_id in _MULTI_REGION_DATASTORE_LOCATIONS:
+        return location_id
+    return "global"
+
+
+def build_datastore_names() -> list[str]:
+    """Returns deduplicated Vertex AI Search data store resource names for PGKA.
+
+    Dialogflow CX Data Store tools bind data stores using numeric project
+    numbers in multi-region locations ('global', 'us', 'eu'). Emitting both
+    numeric project_number (when known) and project_id paths ensures exact
+    string-key matching in SearchConfig filterSpecs. Cross-project full
+    resource paths are returned untouched.
     """
-    lob_filter = f'lob: ANY("{lob.lower()}")'
-    search_config = {
-        "filterSpecs": [
+    raw_ds = str(config.datastore_id).strip() if config.datastore_id else ""
+    if not raw_ds:
+        return []
+    proj_num = get_project_number()
+    eff_proj = (config.project_id or "").strip() or (project or "").strip()
+    if raw_ds.startswith("projects/"):
+        return _resolve_full_datastore_uris(raw_ds, proj_num, eff_proj)
+    suffix = (
+        f"/locations/{_resolve_datastore_location()}"
+        f"/collections/default_collection/dataStores/{raw_ds}"
+    )
+    return _dedupe_project_datastore_uris(suffix, (proj_num, eff_proj))
+
+
+def build_datastore_name() -> str:
+    """Returns the primary Vertex AI Search data store resource name for PGKA."""
+    names = build_datastore_names()
+    return names[0] if names else ""
+
+
+def build_gka_search_context_references(
+    lob: str,
+    language_code: Optional[str] = None,
+    datastore_names: Optional[list[str]] = None,
+) -> tuple[Optional[str], dict]:
+    """Builds the gka_search_config context reference for PGKA/GKA retrieval.
+
+    Filters the shared data store by normalized LOB (omitted when lob is
+    'default' to avoid empty results on unmapped/single-LOB queues) and
+    optionally appends SearchConfig.boostSpecs from config.gka_boost_specs.
+    Returns (lob_filter_or_none, context_references_dict).
+    """
+    resolved_datastores = (
+        datastore_names if datastore_names is not None else build_datastore_names()
+    )
+    if not resolved_datastores:
+        return None, {}
+
+    normalized_lob = (lob or "").strip().lower()
+    lob_filter: Optional[str] = None
+    search_config: dict = {}
+
+    if normalized_lob and normalized_lob != _DEFAULT_LOB:
+        lob_filter = f'lob: ANY("{normalized_lob}")'
+        search_config["filterSpecs"] = [
             {
-                "dataStores": [build_datastore_name()],
+                "dataStores": resolved_datastores,
                 "filter": lob_filter,
             }
         ]
-    }
+
+    if config.gka_boost_specs:
+        search_config["boostSpecs"] = [
+            {
+                "dataStores": resolved_datastores,
+                "spec": [
+                    {
+                        "conditionBoostSpecs": list(config.gka_boost_specs),
+                    }
+                ],
+            }
+        ]
+
+    if not search_config:
+        return None, {}
+
+    effective_language_code = (
+        language_code.strip()
+        if isinstance(language_code, str) and language_code.strip()
+        else (config.language_code or "").strip()
+    )
     # ContextReference is nested under Conversation in dialogflow_v2beta1
     # (google-cloud-dialogflow>=2.41).
     context_reference_type = dialogflow.Conversation.ContextReference
@@ -140,15 +260,52 @@ def build_gka_search_context_references(lob: str) -> tuple[str, dict]:
         "gka_search_config": context_reference_type(
             context_contents=[
                 context_reference_type.ContextContent(
-                    content=json.dumps(search_config),
+                    content=json.dumps(search_config, allow_nan=False),
                     content_format=context_reference_type.ContextContent.ContentFormat.JSON,
                 )
             ],
             update_mode=context_reference_type.UpdateMode.OVERWRITE,
-            language_code=config.language_code,
+            language_code=effective_language_code,
         )
     }
     return lob_filter, context_references
+
+
+def _maybe_ingest_gka_search_config(
+    dialogflow_api: DialogflowAPI,
+    conversation_name: str,
+    lob: str,
+    effective_language_code: str,
+) -> None:
+    """Ingests gka_search_config when DATASTORE_ID resolves valid URIs and specs."""
+    if not config.datastore_id or not str(config.datastore_id).strip():
+        return
+    datastore_names = build_datastore_names()
+    if not datastore_names:
+        logging.warning(
+            "Skipping gka_search_config ingestion for %s: no valid data store URIs resolved from DATASTORE_ID=%s",
+            repr(conversation_name),
+            repr(config.datastore_id),
+        )
+        return
+    lob_filter, context_references = build_gka_search_context_references(
+        lob,
+        language_code=effective_language_code,
+        datastore_names=datastore_names,
+    )
+    if not context_references:
+        return
+    res_ingest = dialogflow_api.ingest_context_references(
+        conversation_name, context_references
+    )
+    if res_ingest is not None:
+        logging.info(
+            "Successfully ingested gka_search_config (filter=%s, boost_specs=%d, language=%s) for conversation %s",
+            repr(lob_filter),
+            len(config.gka_boost_specs),
+            repr(effective_language_code),
+            repr(conversation_name),
+        )
 
 
 def process_open_conversation_message(
@@ -164,7 +321,7 @@ def process_open_conversation_message(
     object for conversation_name, agent_thread, user_thread, and is_opened bool
     """
     queue_config = resolve_queue_config(parameters)
-    lob = str(queue_config.get("lob") or "default")
+    lob = str(queue_config.get("lob") or _DEFAULT_LOB)
     conversation_profile_name = (
         queue_config.get("conversation_profile") or config.conversation_profile_name
     )
@@ -184,6 +341,7 @@ def process_open_conversation_message(
 
     conversation_profile = dialogflow_api.get_conversation_profile(
         conversation_profile_name=conversation_profile_name)
+    effective_language_code = resolve_effective_language_code(conversation_profile)
     agent_audio_config = agent_stream.define_audio_config(conversation_profile)
     customer_audio_config = customer_stream.define_audio_config(
         conversation_profile)
@@ -205,17 +363,10 @@ def process_open_conversation_message(
 
     store_conversation_mapping(conversation_id, conversation_name)
 
-    if is_new_conversation and config.datastore_id:
-        lob_filter, context_references = build_gka_search_context_references(lob)
-        res_ingest = dialogflow_api.ingest_context_references(
-            conversation_name, context_references
+    if is_new_conversation:
+        _maybe_ingest_gka_search_config(
+            dialogflow_api, conversation_name, lob, effective_language_code
         )
-        if res_ingest is not None:
-            logging.info(
-                "Successfully ingested LOB filter '%s' for conversation %s",
-                repr(lob_filter),
-                repr(conversation_name),
-            )
 
     participant_agent = None
     participant_user = None
@@ -238,7 +389,11 @@ def process_open_conversation_message(
     if is_new_conversation and participant_agent:
         banner = build_summarization_context_banner(lob)
         try:
-            dialogflow_api.analyze_text_content(participant_agent.name, banner)
+            dialogflow_api.analyze_text_content(
+                participant_agent.name,
+                banner,
+                language_code=effective_language_code,
+            )
             logging.info("Message #0 Context injected: %s", repr(banner))
         except Exception as e:
             logging.error("Error injecting Message #0 context turn: %s", repr(e))

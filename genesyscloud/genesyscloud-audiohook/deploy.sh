@@ -150,6 +150,23 @@ SECRETS+=(
 )
 AUDIOHOOK_SECRET_FLAGS=(--set-secrets="$(IFS=,; echo "${SECRETS[*]}")")
 
+GKA_RUN_ARGS=()
+if [[ -z "${GCP_PROJECT_NUMBER:-}" && -n "${GCP_PROJECT_ID:-}" ]]; then
+  GCP_PROJECT_NUMBER=$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)' 2>/dev/null || true)
+fi
+if [[ "${GCP_PROJECT_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+  GKA_RUN_ARGS+=(--set-env-vars "^~^GCP_PROJECT_NUMBER=${GCP_PROJECT_NUMBER}")
+fi
+for var in QUEUE_CONFIG_JSON DATASTORE_ID DATASTORE_LOCATION LANGUAGE_CODE DEFAULT_LOB GKA_BOOST_SPECS_JSON; do
+  if [[ -n "${!var:-}" ]]; then
+    if [[ "${!var}" == *"~"* ]]; then
+      echo "ERROR: ${var} cannot contain '~' (reserved gcloud --set-env-vars delimiter)" >&2
+      exit 1
+    fi
+    GKA_RUN_ARGS+=(--set-env-vars "^~^${var}=${!var}")
+  fi
+done
+
 # Cloud Run settings for long-lived Audiohook websockets:
 # --timeout 3600: Cloud Run request timeout (maximum). Each call is one
 #   websocket request, so this is the maximum call duration.
@@ -183,4 +200,5 @@ gcloud run deploy $VOICE_INTERCEPTOR_SERVICE\
   --set-env-vars REDISPORT=$REDISPORT \
   --set-env-vars REDISHOST=$REDISHOST \
   --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
-  --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password
+  --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
+  "${GKA_RUN_ARGS[@]}"
