@@ -249,12 +249,22 @@ class DialogflowAPI:
         )
         return conversation
 
-    def analyze_text_content(self, participant_name: str, text: str):
+    def analyze_text_content(
+        self,
+        participant_name: str,
+        text: str,
+        language_code: str | None = None,
+    ):
         """Injects a synthetic text turn (Message #0) into the conversation transcript
         via unary AnalyzeContent(text_input=...).
         """
+        effective_lang = (
+            language_code.strip()
+            if isinstance(language_code, str) and language_code.strip()
+            else config.language_code
+        )
         text_input = dialogflow.TextInput(
-            text=text, language_code=config.language_code
+            text=text, language_code=effective_lang
         )
         request = dialogflow.AnalyzeContentRequest(
             participant=participant_name,

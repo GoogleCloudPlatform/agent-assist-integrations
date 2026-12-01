@@ -17,6 +17,9 @@
 import json
 import logging
 import os
+import threading
+import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -68,6 +71,7 @@ class AudiohookConfig:
     ui_connector_endpoint: str
     redis_host: str
     redis_port: Optional[int]
+    project_number: Optional[str] = field(default=None)
     redis_tls_enabled: bool = field(default=False)
     redis_ca_cert_path: str = field(default='/secret/redis_ca_cert.pem')
     redis_ca_cert_pem: str = field(default='')
@@ -121,6 +125,7 @@ config = AudiohookConfig(
     client_secret=os.environ.get("CLIENT_SECRET") or os.environ.get("AUDIOHOOK_CLIENT_SECRET"),
     conversation_profile_name=os.environ.get("CONVERSATION_PROFILE_NAME"),
     project_id=os.environ.get("GCP_PROJECT_ID"),
+    project_number=os.environ.get("GCP_PROJECT_NUMBER"),
     ui_connector_endpoint=os.environ.get("UI_CONNECTOR"),
     redis_host=os.environ.get('REDISHOST'),
     redis_port=int(redis_port_env) if redis_port_env is not None else None,
@@ -138,3 +143,69 @@ config = AudiohookConfig(
     datastore_location=os.environ.get("DATASTORE_LOCATION"),
     language_code=os.environ.get("LANGUAGE_CODE", "ja"),
 )
+
+_METADATA_RETRY_COOLDOWN_SECONDS = 60.0
+_project_number_lock = threading.Lock()
+_cached_project_number: Optional[str] = None
+_last_metadata_failure_ts: Optional[float] = None
+
+
+def _is_numeric_project_id(value: Optional[str]) -> bool:
+    return isinstance(value, str) and bool(value) and value.isascii() and value.isdigit()
+
+
+def _fetch_cloud_run_project_number(timeout: float = 1.5) -> Optional[str]:
+    """Fetches numeric GCP project number from the GCE/Cloud Run metadata server."""
+    if not os.environ.get("K_SERVICE"):
+        return None
+    req = urllib.request.Request(
+        "http://metadata.google.internal/computeMetadata/v1/project/numeric-project-id",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    try:
+        # Public Cloud Run link-local metadata server only serves HTTP.
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+            val = resp.read().decode("utf-8").strip()
+            if _is_numeric_project_id(val):
+                return val
+            logger.warning("Unexpected non-numeric project ID from metadata server: %r", val)
+            return None
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve numeric project ID from metadata server "
+            "(set GCP_PROJECT_NUMBER env var to avoid metadata lookup): %s",
+            exc,
+        )
+        return None
+
+
+def get_project_number() -> Optional[str]:
+    """Returns configured GCP_PROJECT_NUMBER or auto-discovers it on Cloud Run.
+
+    Successful metadata lookups are cached for the process lifetime; transient
+    failures are retried after _METADATA_RETRY_COOLDOWN_SECONDS.
+    """
+    global _cached_project_number, _last_metadata_failure_ts
+    configured = (config.project_number or "").strip() if config.project_number else ""
+    if configured:
+        if _is_numeric_project_id(configured):
+            return configured
+        logger.warning("Ignoring non-numeric GCP_PROJECT_NUMBER=%r", configured)
+    if not os.environ.get("K_SERVICE"):
+        return None
+    with _project_number_lock:
+        if _cached_project_number is not None:
+            return _cached_project_number
+        now = time.monotonic()
+        if (
+            _last_metadata_failure_ts is not None
+            and (now - _last_metadata_failure_ts) < _METADATA_RETRY_COOLDOWN_SECONDS
+        ):
+            return None
+        resolved = _fetch_cloud_run_project_number()
+        if resolved is not None:
+            _cached_project_number = resolved
+            _last_metadata_failure_ts = None
+        else:
+            _last_metadata_failure_ts = now
+        return _cached_project_number
