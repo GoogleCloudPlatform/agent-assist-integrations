@@ -3,8 +3,8 @@
 # platforms are covered automatically without maintaining per-directory entries.
 # - Security updates are batched per manifest directory (split into production
 #   vs. development for npm) so runtime fixes can land independently of tooling.
-# - Version updates batch minor/patch updates with a 7-day release cooldown,
-#   leaving major bumps ungrouped for explicit review and staging validation.
+# - Version updates batch all updates (including majors) with a 7-day release
+#   cooldown so dependencies land in a single batched PR per ecosystem.
 version: 2
 updates:
   - package-ecosystem: "pip"
@@ -25,11 +25,8 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
-      minor-patch:
+      version-updates:
         applies-to: version-updates
-        update-types:
-          - "minor"
-          - "patch"
         patterns:
           - "*"
 
@@ -57,19 +54,13 @@ updates:
         dependency-type: "development"
         patterns:
           - "*"
-      production-minor-patch:
+      production-updates:
         applies-to: version-updates
         dependency-type: "production"
-        update-types:
-          - "minor"
-          - "patch"
         patterns:
           - "*"
-      development-minor-patch:
+      development-updates:
         applies-to: version-updates
         dependency-type: "development"
-        update-types:
-          - "minor"
-          - "patch"
         patterns:
           - "*"

@@ -127,7 +127,6 @@ redis_client = redis.StrictRedis(
     port=config.REDIS_PORT,
     health_check_interval=10,
     socket_connect_timeout=15,
-    retry_on_timeout=True,
     socket_keepalive=True,
     retry=redis.retry.Retry(redis.backoff.ExponentialBackoff(cap=5, base=1), 5),
     retry_on_error=[
