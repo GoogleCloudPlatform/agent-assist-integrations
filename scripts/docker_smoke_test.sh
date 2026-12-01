@@ -88,6 +88,7 @@ EOF
     local redis_password
     redis_password="$(openssl rand -hex 24)"
     printf '%s\n' "$redis_password" > "$REDIS_PASSWORD_FILE"
+    chmod 755 "$REDIS_TLS_DIR"
     chmod 644 "${REDIS_TLS_DIR}/ca.crt" "${REDIS_TLS_DIR}/server.crt" \
       "${REDIS_TLS_DIR}/server.key" "$REDIS_PASSWORD_FILE"
 

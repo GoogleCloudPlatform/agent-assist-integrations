@@ -349,14 +349,18 @@ class _RedisFixture:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            _wait_for_redis_ready(
-                self.host,
-                self.port,
-                ca_crt,
-                password,
-                timeout=10.0,
-                proc=self._proc,
-            )
+            try:
+                _wait_for_redis_ready(
+                    self.host,
+                    self.port,
+                    ca_crt,
+                    password,
+                    timeout=10.0,
+                    proc=self._proc,
+                )
+            except Exception:
+                self.stop()
+                raise
             return
 
         name = f"aa-integration-redis-{self.port}"
