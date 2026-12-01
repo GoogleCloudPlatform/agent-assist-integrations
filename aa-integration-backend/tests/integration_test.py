@@ -26,6 +26,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ import unittest
 from unittest import mock
 
 from aiohttp import web
+import redis
 import requests
 import socketio
 
@@ -214,8 +216,68 @@ def _generate_redis_tls_assets(
 
     for path in (ca_crt, server_crt, server_key, password_path):
         os.chmod(path, 0o644)
+    os.chmod(tls_dir, 0o755)
 
     return ca_crt, server_crt, server_key, password_path, password
+
+
+def _wait_for_redis_ready(
+    host: str,
+    port: int,
+    ca_cert_path: Path,
+    password: str,
+    timeout: float = 20.0,
+    proc: subprocess.Popen | None = None,
+    docker_container: str | None = None,
+) -> None:
+    """Polls until Redis responds to TLS 1.2+ + AUTH PING."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    client = redis.StrictRedis(
+        host=host,
+        port=port,
+        ssl=True,
+        ssl_cert_reqs="required",
+        ssl_min_version=ssl.TLSVersion.TLSv1_2,
+        ssl_ca_certs=str(ca_cert_path),
+        password=password,
+        socket_connect_timeout=1.0,
+        socket_timeout=1.0,
+    )
+    try:
+        while time.monotonic() < deadline:
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"redis-server exited prematurely with code "
+                    f"{proc.returncode} before {host}:{port} became ready.")
+            if docker_container is not None:
+                ps = subprocess.run(
+                    ["docker", "ps", "-q", "-f", f"name=^{docker_container}$"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if not ps.stdout.strip():
+                    logs = subprocess.run(
+                        ["docker", "logs", docker_container],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    raise RuntimeError(
+                        f"Redis container {docker_container} exited "
+                        f"prematurely:\n{logs.stdout}\n{logs.stderr}")
+            try:
+                if client.ping():
+                    return
+            except (OSError, redis.exceptions.RedisError) as exc:
+                last_err = exc
+            time.sleep(0.15)
+    finally:
+        client.close()
+    raise TimeoutError(
+        f"Timed out waiting for TLS Redis at {host}:{port} (last error: "
+        f"{last_err})")
 
 
 class _RedisFixture:
@@ -287,7 +349,14 @@ class _RedisFixture:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            _wait_for_port(self.host, self.port, timeout=10.0)
+            _wait_for_redis_ready(
+                self.host,
+                self.port,
+                ca_crt,
+                password,
+                timeout=10.0,
+                proc=self._proc,
+            )
             return
 
         name = f"aa-integration-redis-{self.port}"
@@ -296,7 +365,6 @@ class _RedisFixture:
                 docker_bin,
                 "run",
                 "-d",
-                "--rm",
                 "--name",
                 name,
                 "-p",
@@ -333,7 +401,18 @@ class _RedisFixture:
             stderr=subprocess.PIPE,
         )
         self._docker_container = name
-        _wait_for_port(self.host, self.port, timeout=20.0)
+        try:
+            _wait_for_redis_ready(
+                self.host,
+                self.port,
+                ca_crt,
+                password,
+                timeout=20.0,
+                docker_container=name,
+            )
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """Stops any Redis server spawned by this fixture."""
