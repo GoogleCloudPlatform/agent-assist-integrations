@@ -14,7 +14,7 @@
 
 # Use the official lightweight Python image.
 # https://hub.docker.com/_/python
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Copy local code to the container image.
 ENV APP_HOME /app
@@ -50,4 +50,4 @@ COPY . ./
 # (--timeout 3600 in deploy.sh), not by this value.
 ENV GUNICORN_THREADS=10
 ENV GUNICORN_TIMEOUT=60
-CMD exec gunicorn --bind :$PORT --workers 1 --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT main:app
+CMD exec gunicorn --no-control-socket --bind :$PORT --workers 1 --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT main:app

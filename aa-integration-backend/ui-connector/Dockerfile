@@ -14,7 +14,7 @@
 
 # Use the official lightweight Python image.
 # https://hub.docker.com/_/python
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Copy local code to the container image.
 ENV APP_HOME /app
@@ -30,4 +30,4 @@ RUN pip install -r requirements.txt
 # your production requirements.
 # For environments with multiple CPU cores, increase the number of workers
 # to be equal to the cores available.
-CMD exec gunicorn --bind :$PORT --workers 1 --threads 80 --timeout 0 main:app
+CMD exec gunicorn --no-control-socket --bind :$PORT --workers 1 --threads 80 --timeout 0 main:app
