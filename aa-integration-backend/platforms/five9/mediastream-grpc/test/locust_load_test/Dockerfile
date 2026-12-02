@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM python:3.11-slim
+FROM python:3.15-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y build-essential
 
