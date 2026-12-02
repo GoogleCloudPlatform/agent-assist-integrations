@@ -20,6 +20,19 @@ import getLatestInteractionId from "@salesforce/apex/AgentAssistAuthController.g
 // Module-level shared cache across LWC instances on different record tabs/subtabs
 let latestActiveConversationId = null;
 
+export function clearCachedConversationId() {
+  latestActiveConversationId = null;
+  try {
+    for (const key of [
+      "purecloud_current_conversation_id",
+      "genesys_current_conversation_id"
+    ]) {
+      window.localStorage?.removeItem(key);
+      window.sessionStorage?.removeItem(key);
+    }
+  } catch (e) {}
+}
+
 
 
 const UUID_REGEX =

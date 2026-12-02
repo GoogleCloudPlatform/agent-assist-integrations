@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
-import GenesysCloudPlatformService from "../GenesysCloudPlatformService";
+import GenesysCloudPlatformService, {
+  clearCachedConversationId
+} from "../GenesysCloudPlatformService";
 import {
   setupPlatformServiceTest,
   createMockLwcComponent,
@@ -29,8 +31,9 @@ describe("GenesysCloudPlatformService", () => {
   setupPlatformServiceTest();
 
   beforeEach(() => {
-    // Reset all mocks before each test
+    // Reset all mocks and shared cache before each test
     jest.clearAllMocks();
+    clearCachedConversationId();
 
     // Create mock LWC component
     mockLwc = createMockLwcComponent({ platform: "genesyscloud" });
@@ -439,34 +442,41 @@ describe("GenesysCloudPlatformService", () => {
       );
     });
 
-    it("initializes UI modules when fetchConversationName succeeds", async () => {
+    it("initializes connector when fetchConversationName succeeds", async () => {
       jest.useFakeTimers();
       const fetchSpy = jest
         .spyOn(genesysCloudPlatformService, "fetchConversationName")
         .mockResolvedValue("projects/test/locations/global/conversations/123");
-      const initUIModulesSpy = jest.spyOn(
-        genesysCloudPlatformService,
-        "initUIModules"
-      );
-      const connectorInitSpy = jest.spyOn(
-        genesysCloudPlatformService,
-        "handleConnectorInitialized"
-      );
+      const lifecycleSpy = jest
+        .spyOn(genesysCloudPlatformService, "fetchConversationLifecycleState")
+        .mockResolvedValue("IN_PROGRESS");
+      const connectorInitSpy = jest
+        .spyOn(genesysCloudPlatformService, "handleConnectorInitialized")
+        .mockResolvedValue(undefined);
+      const nextCallWatcherSpy = jest
+        .spyOn(genesysCloudPlatformService, "startNextCallWatcher")
+        .mockImplementation(() => {});
 
       genesysCloudPlatformService.pollForConversationNameByIntegrationKey(
         "12345678-1234-1234-1234-123456789abc"
       );
 
-      // Run microtasks
-      await Promise.resolve();
-      await Promise.resolve();
+      // Flush async poll microtasks (fetchConversationName -> lifecycleState -> handleConnectorInitialized)
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
 
       expect(fetchSpy).toHaveBeenCalled();
+      expect(lifecycleSpy).toHaveBeenCalledWith(
+        "projects/test/locations/global/conversations/123"
+      );
       expect(genesysCloudPlatformService.lwc.conversationName).toBe(
         "projects/test/locations/global/conversations/123"
       );
       expect(connectorInitSpy).toHaveBeenCalled();
-      expect(initUIModulesSpy).toHaveBeenCalled();
+      expect(nextCallWatcherSpy).toHaveBeenCalledWith(
+        "12345678-1234-1234-1234-123456789abc"
+      );
     });
 
     it("schedules next poll when conversationName is not found", async () => {

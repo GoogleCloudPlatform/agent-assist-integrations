@@ -73,6 +73,7 @@ const createTestElement = (overrides = {}) => {
 
 // Helper function to create a mock platform service
 const createMockPlatformService = () => ({
+  initUIModules: jest.fn(),
   teardown: jest.fn(),
   createRequestOptions: jest.fn(),
   checkAndRefreshToken: jest.fn().mockResolvedValue(undefined)
