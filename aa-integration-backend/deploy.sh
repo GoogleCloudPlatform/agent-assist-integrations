@@ -91,8 +91,8 @@ export FIVE9_TRUST_TOKEN_SECRET_NAME=${FIVE9_TRUST_TOKEN_SECRET_NAME:='five9-tru
 export VPC_NETWORK='default'
 export VPC_SUBNET='default'
 export REDIS_INSTANCE_ID='aa-integration-redis'
-export REDIS_TLS_ENABLED=${REDIS_TLS_ENABLED:-'false'}
 export REDIS_CA_CERT_SECRET_NAME=${REDIS_CA_CERT_SECRET_NAME:-'aa-integration-redis-ca-cert'}
+export REDIS_AUTH_SECRET_NAME=${REDIS_AUTH_SECRET_NAME:-'aa-integration-redis-auth'}
 
 # Additional configurations for using a Serverless VPC Access connector to connect to Redis.
 # Please uncomment both variable settings if it's the preferred option.
@@ -312,11 +312,13 @@ if [[ "$REDIS_INSTANCE_ID" = \
     --filter=$REDIS_INSTANCE_ID --format='value(INSTANCE_NAME)' | grep ^$REDIS_INSTANCE_ID$` ]]; then
   echo "Skip creating redis instance $REDIS_INSTANCE_ID as it exists."
 else
-  REDIS_CREATE_TLS_ARGS=()
-  if [[ "$(printf '%s' "$REDIS_TLS_ENABLED" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-    REDIS_CREATE_TLS_ARGS+=(--transit-encryption-mode=SERVER_AUTHENTICATION)
-  fi
-  gcloud redis instances create $REDIS_INSTANCE_ID --size=5 --region=$SERVICE_REGION "${REDIS_CREATE_TLS_ARGS[@]}" --format=json
+  gcloud redis instances create $REDIS_INSTANCE_ID \
+    --size=5 \
+    --region=$SERVICE_REGION \
+    --transit-encryption-mode=SERVER_AUTHENTICATION \
+    --enable-auth \
+    --quiet \
+    --format=json
 fi
 
 # (Optional) Create a Serverless VPC Access connector with a custom IP range.
@@ -339,36 +341,42 @@ fi
 export REDIS_HOST=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(host)'`
 export REDIS_PORT=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(port)'`
 
-# Progressive upgrade: when REDIS_TLS_ENABLED=true, export Memorystore Server CA
-# certificate(s) to Secret Manager and mount them on Cloud Run services.
-REDIS_TLS_ENV_ARGS=()
-REDIS_TLS_RUN_ARGS=()
-if [[ "$(printf '%s' "$REDIS_TLS_ENABLED" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-  REDIS_CA_PEM="$(gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format='value[separator="\n"](serverCaCerts[].cert)')"
-  if [[ -z "$REDIS_CA_PEM" ]]; then
-    echo "Error: REDIS_TLS_ENABLED=true but no serverCaCerts found on Redis instance $REDIS_INSTANCE_ID." >&2
-    echo "Memorystore for Redis requires --transit-encryption-mode=SERVER_AUTHENTICATION at instance creation time." >&2
-    exit 1
-  fi
-  if [[ $REDIS_CA_CERT_SECRET_NAME = `gcloud secrets list --filter=$REDIS_CA_CERT_SECRET_NAME --format='value(NAME)' | grep ^$REDIS_CA_CERT_SECRET_NAME$` ]]; then
-    printf '%s\n' "$REDIS_CA_PEM" | gcloud secrets versions add $REDIS_CA_CERT_SECRET_NAME --data-file=-
-  else
-    printf '%s\n' "$REDIS_CA_PEM" | \
-    gcloud secrets create $REDIS_CA_CERT_SECRET_NAME \
-      --data-file=- \
-      --replication-policy=user-managed \
-      --locations=$SERVICE_REGION
-  fi
-  CONNECTOR_SECRETS="${CONNECTOR_SECRETS},/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest"
-  REDIS_TLS_ENV_ARGS+=(
-    --set-env-vars REDIS_TLS_ENABLED=true
-    --set-env-vars REDIS_CA_CERT_PATH=/secret/redis_ca_cert.pem
-  )
-  REDIS_TLS_RUN_ARGS+=(
-    --update-secrets=/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest
-    "${REDIS_TLS_ENV_ARGS[@]}"
-  )
+# Export Memorystore Server CA certificate(s) and AUTH string to Secret Manager
+# and mount them on Cloud Run services in separate subdirectories.
+REDIS_CA_PEM="$(gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format='value[separator="\n"](serverCaCerts[].cert)')"
+if [[ -z "$REDIS_CA_PEM" ]]; then
+  echo "Error: No serverCaCerts found on Redis instance $REDIS_INSTANCE_ID." >&2
+  echo "Memorystore for Redis requires --transit-encryption-mode=SERVER_AUTHENTICATION at instance creation time." >&2
+  exit 1
 fi
+if [[ $REDIS_CA_CERT_SECRET_NAME = `gcloud secrets list --filter=$REDIS_CA_CERT_SECRET_NAME --format='value(NAME)' | grep ^$REDIS_CA_CERT_SECRET_NAME$` ]]; then
+  printf '%s\n' "$REDIS_CA_PEM" | gcloud secrets versions add $REDIS_CA_CERT_SECRET_NAME --data-file=-
+else
+  printf '%s\n' "$REDIS_CA_PEM" | \
+  gcloud secrets create $REDIS_CA_CERT_SECRET_NAME \
+    --data-file=- \
+    --replication-policy=user-managed \
+    --locations=$SERVICE_REGION
+fi
+
+REDIS_AUTH_STRING="$(gcloud redis instances get-auth-string $REDIS_INSTANCE_ID --region $SERVICE_REGION --format='value(authString)')"
+if [[ -z "$REDIS_AUTH_STRING" ]]; then
+  echo "Error: No authString found on Redis instance $REDIS_INSTANCE_ID." >&2
+  echo "Create the Redis instance with --enable-auth or run: gcloud redis instances update $REDIS_INSTANCE_ID --region=$SERVICE_REGION --enable-auth" >&2
+  exit 1
+fi
+if [[ $REDIS_AUTH_SECRET_NAME = `gcloud secrets list --filter=$REDIS_AUTH_SECRET_NAME --format='value(NAME)' | grep ^$REDIS_AUTH_SECRET_NAME$` ]]; then
+  printf '%s' "$REDIS_AUTH_STRING" | gcloud secrets versions add $REDIS_AUTH_SECRET_NAME --data-file=-
+else
+  printf '%s' "$REDIS_AUTH_STRING" | \
+  gcloud secrets create $REDIS_AUTH_SECRET_NAME \
+    --data-file=- \
+    --replication-policy=user-managed \
+    --locations=$SERVICE_REGION
+fi
+
+INTERCEPTOR_SECRETS="/secret/redis/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest,/secret/redis-auth/redis_password=${REDIS_AUTH_SECRET_NAME}:latest"
+CONNECTOR_SECRETS="${CONNECTOR_SECRETS},${INTERCEPTOR_SECRETS}"
 
 
 echo -e '\n\n ========================= Deploy UI Connector Service ========================= \n\n'
@@ -401,7 +409,8 @@ if [[ -z $VPC_CONNECTOR_NAME ]]; then
   --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
   --set-env-vars TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID \
   --set-env-vars APP_AUTH_OPTION=$APP_AUTH_OPTION \
-  "${REDIS_TLS_ENV_ARGS[@]}"
+  --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+  --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password
 
 else
   echo "Deploying with a Serverless VPC Access connector."
@@ -428,7 +437,8 @@ else
     --set-env-vars GENESYS_CLOUD_ORGANIZATION_ID="$GENESYS_CLOUD_ORGANIZATION_ID" \
     --set-env-vars TWILIO_ACCOUNT_SID=$TWILIO_ACCOUNT_SID \
     --set-env-vars APP_AUTH_OPTION=$APP_AUTH_OPTION \
-    "${REDIS_TLS_ENV_ARGS[@]}"
+    --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password
 fi
 
 
@@ -450,9 +460,11 @@ if [[ -z $VPC_CONNECTOR_NAME ]]; then
     --min-instances=1 \
     --concurrency=80 \
     --no-cpu-throttling \
+    --set-secrets="$INTERCEPTOR_SECRETS" \
     --set-env-vars REDISHOST=$REDIS_HOST \
     --set-env-vars REDISPORT=$REDIS_PORT \
-    "${REDIS_TLS_RUN_ARGS[@]}"
+    --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password
 else
   echo "Deploying with a Serverless VPC Access connector."
   gcloud run deploy $INTERCEPTOR_SERVICE_NAME \
@@ -466,9 +478,11 @@ else
     --ingress=internal \
     --min-instances=1 \
     --no-cpu-throttling \
+    --set-secrets="$INTERCEPTOR_SECRETS" \
     --set-env-vars REDISHOST=$REDIS_HOST \
     --set-env-vars REDISPORT=$REDIS_PORT \
-    "${REDIS_TLS_RUN_ARGS[@]}"
+    --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+    --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password
 fi
 
 echo -e '\n\n ================= Create Cloud PubSub Topic ================== \n\n'

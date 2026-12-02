@@ -42,18 +42,10 @@ STREAMING_RETRY_MAX_BACKOFF_SECONDS = 30.0
 LOCATION_ID_REGEX = r"^projects\/[^/]+\/locations\/([^/]+)"
 
 def get_redis_tls_kwargs(
-    tls_enabled: bool,
     ca_cert_path: str,
     ca_cert_pem: str,
 ) -> dict:
-    """Returns TLS kwargs for redis.StrictRedis when REDIS_TLS_ENABLED=true.
-
-    Progressive upgrade: returns an empty dict when TLS is disabled.
-    When enabled, enforces TLS 1.2+ with required Server CA verification and
-    fails closed if no CA certificate file or PEM string is provided.
-    """
-    if not tls_enabled:
-        return {}
+    """Returns TLS 1.2+ kwargs for redis.StrictRedis with Server CA check."""
     tls_kwargs = {
         "ssl": True,
         "ssl_cert_reqs": "required",
@@ -65,13 +57,26 @@ def get_redis_tls_kwargs(
         tls_kwargs["ssl_ca_data"] = ca_cert_pem.replace("\\n", "\n")
     else:
         raise ValueError(
-            "REDIS_TLS_ENABLED is true, but no Memorystore Server CA "
-            "certificate was found. Mount the CA PEM at REDIS_CA_CERT_PATH "
-            "or set REDIS_CA_CERT_PEM."
-        )
+            "Memorystore Server CA certificate not found. Mount the CA PEM at "
+            "REDIS_CA_CERT_PATH or set REDIS_CA_CERT_PEM.")
     return tls_kwargs
 
 
+def get_redis_auth_kwargs(
+    password_path: str,
+    password: str,
+) -> dict:
+    """Returns AUTH kwargs for redis.StrictRedis from Secret Manager or env."""
+    if password_path and os.path.isfile(password_path):
+        with open(password_path, "r", encoding="utf-8") as auth_file:
+            secret = auth_file.read().rstrip("\r\n")
+        if secret:
+            return {"password": secret}
+    if password:
+        return {"password": password}
+    raise ValueError(
+        "Redis AUTH password not found. Mount the password at "
+        "REDIS_PASSWORD_PATH or set REDIS_PASSWORD.")
 credentials, project = google.auth.default()
 # Initialize redis client with retry strategy for connection resilience
 redis_client = redis.StrictRedis(
@@ -89,10 +94,13 @@ redis_client = redis.StrictRedis(
         )
     ),
     **get_redis_tls_kwargs(
-        config.redis_tls_enabled,
         config.redis_ca_cert_path,
         config.redis_ca_cert_pem,
-    )
+    ),
+    **get_redis_auth_kwargs(
+        config.redis_password_path,
+        config.redis_password,
+    ),
 )
 
 try:

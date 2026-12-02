@@ -25,6 +25,11 @@ os.environ['GCP_PROJECT_ID'] = 'fake-project'
 os.environ['UI_CONNECTOR'] = 'https://fake-ui-connector'
 os.environ['REDISHOST'] = 'localhost'
 os.environ['REDISPORT'] = '6379'
+os.environ.setdefault(
+    'REDIS_CA_CERT_PEM',
+    '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----',
+)
+os.environ.setdefault('REDIS_PASSWORD', 'fake_redis_password')
 
 # Add current dir to path to import dialogflow_api
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
@@ -180,49 +185,6 @@ class TestDialogflowAPI(unittest.TestCase):
             '[CONTEXT FOR SUMMARIZATION ONLY]',
         )
         api.participants_client.analyze_content.assert_called_once()
-
-    def test_get_redis_tls_kwargs_progressive_upgrade(self):
-        import ssl
-        import tempfile
-
-        self.assertEqual(
-            dialogflow_api.get_redis_tls_kwargs(
-                False, '/secret/redis_ca_cert.pem', ''
-            ),
-            {},
-        )
-
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.pem') as ca_file:
-            ca_file.write('-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n')
-            ca_file.flush()
-            self.assertEqual(
-                dialogflow_api.get_redis_tls_kwargs(True, ca_file.name, ''),
-                {
-                    'ssl': True,
-                    'ssl_cert_reqs': 'required',
-                    'ssl_min_version': ssl.TLSVersion.TLSv1_2,
-                    'ssl_ca_certs': ca_file.name,
-                },
-            )
-
-        self.assertEqual(
-            dialogflow_api.get_redis_tls_kwargs(
-                True,
-                '/nonexistent/redis_ca_cert.pem',
-                '-----BEGIN CERTIFICATE-----\\nFAKE\\n-----END CERTIFICATE-----',
-            ),
-            {
-                'ssl': True,
-                'ssl_cert_reqs': 'required',
-                'ssl_min_version': ssl.TLSVersion.TLSv1_2,
-                'ssl_ca_data': '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----',
-            },
-        )
-
-        with self.assertRaises(ValueError):
-            dialogflow_api.get_redis_tls_kwargs(
-                True, '/nonexistent/redis_ca_cert.pem', ''
-            )
 
 
 if __name__ == '__main__':

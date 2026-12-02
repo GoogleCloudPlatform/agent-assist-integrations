@@ -88,15 +88,8 @@ def psubscribe_exception_handler(ex, pubsub, unused_thread):  # pylint: disable=
     time.sleep(2)
 
 
-def get_redis_tls_kwargs(tls_enabled, ca_cert_path, ca_cert_pem):
-    """Returns TLS kwargs for redis.StrictRedis when REDIS_TLS_ENABLED=true.
-
-    Progressive upgrade: returns an empty dict when TLS is disabled.
-    When enabled, enforces TLS 1.2+ with required Server CA verification and
-    fails closed if no CA certificate file or PEM string is provided.
-    """
-    if not tls_enabled:
-        return {}
+def get_redis_tls_kwargs(ca_cert_path, ca_cert_pem):
+    """Returns TLS 1.2+ kwargs for redis.StrictRedis with Server CA check."""
     tls_kwargs = {
         "ssl": True,
         "ssl_cert_reqs": "required",
@@ -108,13 +101,23 @@ def get_redis_tls_kwargs(tls_enabled, ca_cert_path, ca_cert_pem):
         tls_kwargs["ssl_ca_data"] = ca_cert_pem.replace("\\n", "\n")
     else:
         raise ValueError(
-            "REDIS_TLS_ENABLED is true, but no Memorystore Server CA "
-            "certificate was found. Mount the CA PEM at REDIS_CA_CERT_PATH "
-            "or set REDIS_CA_CERT_PEM."
-        )
+            "Memorystore Server CA certificate not found. Mount the CA PEM at "
+            "REDIS_CA_CERT_PATH or set REDIS_CA_CERT_PEM.")
     return tls_kwargs
 
 
+def get_redis_auth_kwargs(password_path, password):
+    """Returns AUTH kwargs for redis.StrictRedis from Secret Manager or env."""
+    if password_path and os.path.isfile(password_path):
+        with open(password_path, "r", encoding="utf-8") as auth_file:
+            secret = auth_file.read().rstrip("\r\n")
+        if secret:
+            return {"password": secret}
+    if password:
+        return {"password": password}
+    raise ValueError(
+        "Redis AUTH password not found. Mount the password at "
+        "REDIS_PASSWORD_PATH or set REDIS_PASSWORD.")
 SERVER_ID = f"{secrets.token_hex(8)}-{datetime.now().timestamp()}"
 logging.info("--------- SERVER_ID: %s ---------", repr(SERVER_ID))
 redis_client = redis.StrictRedis(
@@ -131,9 +134,12 @@ redis_client = redis.StrictRedis(
         redis.exceptions.ResponseError,
     ],
     **get_redis_tls_kwargs(
-        config.REDIS_TLS_ENABLED,
         config.REDIS_CA_CERT_PATH,
         config.REDIS_CA_CERT_PEM,
+    ),
+    **get_redis_auth_kwargs(
+        config.REDIS_PASSWORD_PATH,
+        config.REDIS_PASSWORD,
     ),
 )
 p = redis_client.pubsub(ignore_subscribe_messages=True)

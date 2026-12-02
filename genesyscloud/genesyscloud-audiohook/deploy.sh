@@ -79,8 +79,6 @@ export API_KEY=${API_KEY:-${AUDIOHOOK_API_KEY:-}}
 export CLIENT_SECRET=${CLIENT_SECRET:-${AUDIOHOOK_CLIENT_SECRET:-}}
 export API_KEY_SECRET_NAME=${API_KEY_SECRET_NAME:-audiohook-api-key}
 export CLIENT_SECRET_NAME=${CLIENT_SECRET_NAME:-audiohook-client-secret}
-export REDIS_TLS_ENABLED=${REDIS_TLS_ENABLED:-false}
-export REDIS_CA_CERT_SECRET_NAME=${REDIS_CA_CERT_SECRET_NAME:-aa-integration-redis-ca-cert}
 SECRET_REGION=${CLOUD_RUN_SERVICE_REGION:-$SERVICE_REGION}
 
 # Ensures a Secret Manager secret exists and prints its pinned numeric version.
@@ -144,19 +142,13 @@ for spec in "API_KEY:API_KEY_SECRET_NAME:API_KEY" "CLIENT_SECRET:CLIENT_SECRET_N
   fi
 done
 
-REDIS_TLS_RUN_ARGS=()
-if [[ "$(printf '%s' "$REDIS_TLS_ENABLED" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-  SECRETS+=("/secret/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest")
-  REDIS_TLS_RUN_ARGS+=(
-    --set-env-vars REDIS_TLS_ENABLED=true
-    --set-env-vars REDIS_CA_CERT_PATH=/secret/redis_ca_cert.pem
-  )
-fi
-
-AUDIOHOOK_SECRET_FLAGS=(--clear-secrets)
-if [ "${#SECRETS[@]}" -gt 0 ]; then
-  AUDIOHOOK_SECRET_FLAGS=(--set-secrets="$(IFS=,; echo "${SECRETS[*]}")")
-fi
+export REDIS_CA_CERT_SECRET_NAME=${REDIS_CA_CERT_SECRET_NAME:-aa-integration-redis-ca-cert}
+export REDIS_AUTH_SECRET_NAME=${REDIS_AUTH_SECRET_NAME:-aa-integration-redis-auth}
+SECRETS+=(
+  "/secret/redis/redis_ca_cert.pem=${REDIS_CA_CERT_SECRET_NAME}:latest"
+  "/secret/redis-auth/redis_password=${REDIS_AUTH_SECRET_NAME}:latest"
+)
+AUDIOHOOK_SECRET_FLAGS=(--set-secrets="$(IFS=,; echo "${SECRETS[*]}")")
 
 # Cloud Run settings for long-lived Audiohook websockets:
 # --timeout 3600: Cloud Run request timeout (maximum). Each call is one
@@ -190,4 +182,5 @@ gcloud run deploy $VOICE_INTERCEPTOR_SERVICE\
   --set-env-vars UI_CONNECTOR=$UI_CONNECTOR \
   --set-env-vars REDISPORT=$REDISPORT \
   --set-env-vars REDISHOST=$REDISHOST \
-  "${REDIS_TLS_RUN_ARGS[@]}"
+  --set-env-vars REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
+  --set-env-vars REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password

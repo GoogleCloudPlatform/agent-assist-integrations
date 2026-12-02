@@ -12,15 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import unittest
-import json
 import base64
-from unittest.mock import Mock, patch, MagicMock
 import datetime
+import json
 import os
+import ssl
 import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch, MagicMock
 
 os.environ.setdefault('LOGGING_FILE', '/tmp/test.log')
+os.environ.setdefault(
+    'REDIS_CA_CERT_PEM',
+    '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----',
+)
+os.environ.setdefault('REDIS_PASSWORD', 'fake_redis_password')
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 
 if 'redis' not in sys.modules:
@@ -31,7 +38,7 @@ if 'redis' not in sys.modules:
         sys.modules['redis'] = mock_redis
 
 import main
-from main import app
+from main import app, get_redis_auth_kwargs, get_redis_tls_kwargs
 
 SERVER_ID = 'SERVER_001'
 CONVERSATION_ID = 'fake-conversation-001'
@@ -143,46 +150,6 @@ class TestInterceptorAPI(unittest.TestCase):
         # Ack messeages to avoid unnecessary retry.
         self.assertEqual(response.status_code, 204)
 
-    def test_get_redis_tls_kwargs_progressive_upgrade(self):
-        """Verifies Redis TLS is opt-in and enforces TLS 1.2+ with CA verification."""
-        import ssl
-        import tempfile
-
-        self.assertEqual(
-            main.get_redis_tls_kwargs(False, '/secret/redis_ca_cert.pem', ''),
-            {},
-        )
-
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.pem') as ca_file:
-            ca_file.write('-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n')
-            ca_file.flush()
-            self.assertEqual(
-                main.get_redis_tls_kwargs(True, ca_file.name, ''),
-                {
-                    'ssl': True,
-                    'ssl_cert_reqs': 'required',
-                    'ssl_min_version': ssl.TLSVersion.TLSv1_2,
-                    'ssl_ca_certs': ca_file.name,
-                },
-            )
-
-        self.assertEqual(
-            main.get_redis_tls_kwargs(
-                True,
-                '/nonexistent/redis_ca_cert.pem',
-                '-----BEGIN CERTIFICATE-----\\nFAKE\\n-----END CERTIFICATE-----',
-            ),
-            {
-                'ssl': True,
-                'ssl_cert_reqs': 'required',
-                'ssl_min_version': ssl.TLSVersion.TLSv1_2,
-                'ssl_ca_data': '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----',
-            },
-        )
-
-        with self.assertRaises(ValueError):
-            main.get_redis_tls_kwargs(True, '/nonexistent/redis_ca_cert.pem', '')
-
     @patch('main.datetime')
     @patch('main.redis_client.smembers', return_value={bytes(SERVER_ID, encoding='raw_unicode_escape')})
     @patch('main.redis_client.publish')
@@ -233,6 +200,59 @@ class TestInterceptorAPI(unittest.TestCase):
             json.dumps(expected_msg),
         )
         self.assertEqual(response.status_code, 204)
+
+    def test_get_redis_tls_kwargs(self):
+        """Verifies Redis TLS enforces TLS 1.2+ with CA verification."""
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.pem') as ca_file:
+            ca_file.write(
+                '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n'
+            )
+            ca_file.flush()
+            self.assertEqual(
+                get_redis_tls_kwargs(ca_file.name, ''),
+                {
+                    'ssl': True,
+                    'ssl_cert_reqs': 'required',
+                    'ssl_min_version': ssl.TLSVersion.TLSv1_2,
+                    'ssl_ca_certs': ca_file.name,
+                },
+            )
+
+        self.assertEqual(
+            get_redis_tls_kwargs(
+                '/nonexistent/redis_ca_cert.pem',
+                ('-----BEGIN CERTIFICATE-----\\nFAKE\\n'
+                 '-----END CERTIFICATE-----'),
+            ),
+            {
+                'ssl': True,
+                'ssl_cert_reqs': 'required',
+                'ssl_min_version': ssl.TLSVersion.TLSv1_2,
+                'ssl_ca_data': ('-----BEGIN CERTIFICATE-----\nFAKE\n'
+                                '-----END CERTIFICATE-----'),
+            },
+        )
+
+        with self.assertRaises(ValueError):
+            get_redis_tls_kwargs('/nonexistent/redis_ca_cert.pem', '')
+
+    def test_get_redis_auth_kwargs(self):
+        """Verifies Redis AUTH supports file or env password and fails closed."""
+        self.assertEqual(
+            get_redis_auth_kwargs('/nonexistent/redis_password', 'env-secret'),
+            {'password': 'env-secret'},
+        )
+
+        with tempfile.NamedTemporaryFile(mode='w') as auth_file:
+            auth_file.write('file-secret\n')
+            auth_file.flush()
+            self.assertEqual(
+                get_redis_auth_kwargs(auth_file.name, 'env-secret'),
+                {'password': 'file-secret'},
+            )
+
+        with self.assertRaises(ValueError):
+            get_redis_auth_kwargs('/nonexistent/redis_password', '')
 
 
 if __name__ == '__main__':

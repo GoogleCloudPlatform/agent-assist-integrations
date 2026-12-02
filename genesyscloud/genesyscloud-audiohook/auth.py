@@ -318,6 +318,8 @@ def _verify_hmac_signature(
         'HMAC signature mismatch. Reconstructed base: %s', repr(last_sig_base)
     )
     return 'HMAC signature verification failed'
+
+
 def verify_signature(
     headers: Mapping[str, str],
     method: str,
