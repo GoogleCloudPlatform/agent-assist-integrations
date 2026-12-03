@@ -118,8 +118,6 @@ def get_redis_auth_kwargs(password_path, password):
     raise ValueError(
         "Redis AUTH password not found. Mount the password at "
         "REDIS_PASSWORD_PATH or set REDIS_PASSWORD.")
-
-
 SERVER_ID = f"{secrets.token_hex(8)}-{datetime.now().timestamp()}"
 logging.info("--------- SERVER_ID: %s ---------", repr(SERVER_ID))
 redis_client = redis.StrictRedis(

@@ -16,7 +16,7 @@ import os
 import logging
 
 # The id of the GCP project where Cloud Run services are deployed on.
-GCP_PROJECT_ID = os.environ['GCP_PROJECT_ID']
+GCP_PROJECT_ID = os.environ.get('GCP_PROJECT_ID', '')
 
 # Set up the connection with Redis database
 REDIS_HOST = os.environ.get('REDISHOST', 'localhost')
@@ -47,6 +47,9 @@ logging.basicConfig(filename=os.environ.get(
 # Reference: https://cloud.google.com/run/docs/configuring/secrets#mounting-secrets.
 JWT_SECRET_KEY_PATH = os.environ.get('JWT_SECRET_KEY_PATH',
                                      '/secret/jwt_secret_key')
+
+# The expected audience for OIDC tokens used for service-to-service authentication.
+OIDC_AUDIENCE = os.environ.get('OIDC_AUDIENCE', '')
 
 # Origin or comma-separated list of origins allowed to connect to this server.
 # Set CORS_ALLOWED_ORIGINS in the environment to restrict origins (defaults to '*').
@@ -81,7 +84,7 @@ APP_AUTH_OPTION = os.environ.get('APP_AUTH_OPTION', '')
 # For sandbox environment, please replace login.salesforce.com with test.salesforce.com.
 # For SalesforceLWC auth option, please replace login.salesforce.com with <your-salesforce-org-domain>.<org-type>.lightning.force.com.
 SALESFORCE_DOMAIN = os.environ.get('SALESFORCE_DOMAIN', 'login.salesforce.com')
-SALESFORCE_ORGANIZATION_ID = os.environ.get('SALESFORCE_ORGANIZATION_ID', 'YOUR_ORGANIZATION_ID')
+SALESFORCE_ORGANIZATION_ID = os.environ.get('SALESFORCE_ORGANIZATION_ID', '')
 
 # Genesys Cloud configuration.
 GENESYS_CLOUD_REGION = os.environ.get('GENESYS_CLOUD_REGION', 'mypurecloud.com')
@@ -89,9 +92,12 @@ GENESYS_CLOUD_ORGANIZATION_ID = os.environ.get(
     'GENESYS_CLOUD_ORGANIZATION_ID', '')
 
 # Twilio configuration.
-TWILIO_FLEX_ENVIRONMENT = os.environ.get('TWILIO_FLEX_ENVIRONMENT', 'YOUR_DOMAIN.twil.io')
-TWILIO_ACCOUNT_SID = os.environ.get('TWILIO_ACCOUNT_SID', 'YOUR_TWILIO_ACCOUNT_SID')
-TWILIO_ACCOUNTS_API_URL = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}.json"
+TWILIO_FLEX_ENVIRONMENT = os.environ.get('TWILIO_FLEX_ENVIRONMENT', '')
+TWILIO_ACCOUNT_SID = os.environ.get('TWILIO_ACCOUNT_SID', '')
+TWILIO_ACCOUNTS_API_URL = (
+    f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}.json"
+    if TWILIO_ACCOUNT_SID else ''
+)
 
 # Five9 configuration.
-FIVE9_TRUST_TOKEN = os.environ.get('FIVE9_TRUST_TOKEN', 'YOUR_FIVE9_TRUST_TOKEN')
+FIVE9_TRUST_TOKEN = os.environ.get('FIVE9_TRUST_TOKEN', '')
