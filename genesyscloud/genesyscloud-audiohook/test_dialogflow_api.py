@@ -55,7 +55,38 @@ sys.modules['google.oauth2'] = mock_google_oauth2
 sys.modules['google.oauth2.id_token'] = mock_google_oauth2_id_token
 sys.modules['google.api_core'] = MagicMock()
 sys.modules['google.api_core.client_options'] = MagicMock()
-sys.modules['google.api_core.exceptions'] = MagicMock()
+class _FakeOutOfRange(Exception):
+    pass
+
+
+class _FakeFailedPrecondition(Exception):
+    pass
+
+
+class _FakeResourceExhausted(Exception):
+    pass
+
+
+class _FakeDeadlineExceeded(Exception):
+    pass
+
+
+class _FakeServiceUnavailable(Exception):
+    pass
+
+
+class _FakeAborted(Exception):
+    pass
+
+
+mock_exceptions = MagicMock()
+mock_exceptions.OutOfRange = _FakeOutOfRange
+mock_exceptions.FailedPrecondition = _FakeFailedPrecondition
+mock_exceptions.ResourceExhausted = _FakeResourceExhausted
+mock_exceptions.DeadlineExceeded = _FakeDeadlineExceeded
+mock_exceptions.ServiceUnavailable = _FakeServiceUnavailable
+mock_exceptions.Aborted = _FakeAborted
+sys.modules['google.api_core.exceptions'] = mock_exceptions
 sys.modules['google.cloud'] = MagicMock()
 sys.modules['google.cloud.dialogflow_v2beta1'] = MagicMock()
 sys.modules['redis'] = MagicMock()
@@ -185,6 +216,20 @@ class TestDialogflowAPI(unittest.TestCase):
             '[CONTEXT FOR SUMMARIZATION ONLY]',
         )
         api.participants_client.analyze_content.assert_called_once()
+
+    def test_streaming_analyze_content_restarts_on_transient_grpc_errors(self):
+        api = dialogflow_api.DialogflowAPI()
+        mock_stream = MagicMock()
+        mock_stream.generator.return_value = iter([b'audio'])
+        mock_participant = MagicMock()
+        mock_participant.name = 'projects/p/locations/global/conversations/c/participants/p1'
+        mock_audio_config = MagicMock()
+
+        for exc_cls in (_FakeDeadlineExceeded, _FakeServiceUnavailable, _FakeAborted):
+            with self.subTest(exception=exc_cls.__name__):
+                api.participants_client.streaming_analyze_content.side_effect = exc_cls('504 Stream removed')
+                result = api.streaming_analyze_content(mock_stream, mock_participant, mock_audio_config)
+                self.assertTrue(result)
 
 
 if __name__ == '__main__':

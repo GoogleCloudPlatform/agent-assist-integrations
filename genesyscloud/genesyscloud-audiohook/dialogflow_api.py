@@ -25,7 +25,14 @@ import time
 import google.auth
 import redis
 from google.api_core.client_options import ClientOptions
-from google.api_core.exceptions import FailedPrecondition, OutOfRange, ResourceExhausted
+from google.api_core.exceptions import (
+    Aborted,
+    DeadlineExceeded,
+    FailedPrecondition,
+    OutOfRange,
+    ResourceExhausted,
+    ServiceUnavailable,
+)
 from google.cloud import dialogflow_v2beta1 as dialogflow
 
 from audio_stream import Stream
@@ -419,6 +426,12 @@ class DialogflowAPI:
             logging.warning(
                 "The single audio stream exceeded maximum duration restrictions %s ", repr(e))
             # return to restart the stream.
+            return True
+        except (DeadlineExceeded, ServiceUnavailable, Aborted) as e:
+            logging.warning(
+                "Transient gRPC error in StreamingAnalyzeContent (%s); restarting stream.",
+                repr(e))
+            # return to restart the stream without killing the participant thread.
             return True
         except FailedPrecondition as e:
             # Do not close the stream here: a closed stream is only re-opened
