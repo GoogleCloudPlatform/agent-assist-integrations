@@ -108,6 +108,7 @@ export const createMockPlatformService = () => {
     return {
       init: jest.fn().mockResolvedValue(undefined),
       initAgentAssistEvents: jest.fn(),
+      initUIModules: jest.fn(),
       initEventDragnet: jest.fn(),
       teardown: jest.fn(),
       registerAuthToken: jest.fn().mockResolvedValue("mock-token"),

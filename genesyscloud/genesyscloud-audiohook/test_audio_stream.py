@@ -17,6 +17,7 @@ import os
 import secrets
 import sys
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("API_KEY", secrets.token_urlsafe(16))
 os.environ.setdefault(
@@ -30,7 +31,10 @@ os.environ.setdefault("REDISPORT", "6379")
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
-from audio_stream import Stream  # pylint: disable=wrong-import-position
+from audio_stream import (  # pylint: disable=wrong-import-position
+    SINGLE_STREAM_HARD_CEILING_SECONDS,
+    Stream,
+)
 
 
 class TestAudioStream(unittest.TestCase):
@@ -48,6 +52,29 @@ class TestAudioStream(unittest.TestCase):
         self.assertEqual(yielded, [b"chunk-1-chunk-2"])
         self.assertEqual(stream.audio_input_chunks, [b"chunk-1-", b"chunk-2"])
         self.assertTrue(stream.closed)
+
+    def test_generator_rotates_at_hard_wall_clock_ceiling_without_is_final(self):
+        """Exits generator cleanly at the hard duration ceiling even if is_final is False."""
+        stream = Stream(rate=8000, chunk_size=160)
+        stream.fill_buffer(b"chunk-1")
+        stream.is_final = False
+
+        # First monotonic() call records stream start (1000.0);
+        # second call in _next_audio_batch sees elapsed >= hard ceiling.
+        with patch(
+            "audio_stream.time.monotonic",
+            side_effect=[
+                1000.0,
+                1000.0 + SINGLE_STREAM_HARD_CEILING_SECONDS,
+                1000.0 + SINGLE_STREAM_HARD_CEILING_SECONDS,
+            ],
+        ):
+            yielded = list(stream.generator())
+
+        self.assertEqual(yielded, [])
+        # Stream stays open so maintained_streaming_analyze_content restarts it.
+        self.assertFalse(stream.closed)
+        self.assertEqual(stream.restart_counter, 1)
 
 
 if __name__ == "__main__":

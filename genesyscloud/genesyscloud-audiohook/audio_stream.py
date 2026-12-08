@@ -18,6 +18,7 @@ https://github.com/GoogleCloudPlatform/python-docs-samples/blob/main/dialogflow/
 import logging
 import queue
 import threading
+import time
 
 import google.cloud.dialogflow_v2beta1 as dialogflow
 
@@ -25,6 +26,9 @@ from audiohook_config import config
 
 MAX_BUFFER_SECONDS = 10
 SINGLE_STREAM_MAX_DURATION = 90000
+# Hard wall-clock ceiling (seconds) to force a clean half-close and stream
+# rotation even if STT never emits is_final (well below the 300s gRPC limit).
+SINGLE_STREAM_HARD_CEILING_SECONDS = 240
 class Stream:
     """Opens a stream as a generator yielding the audio chunks.
     The generator method returns an iterator that contains subsequent audio
@@ -65,6 +69,8 @@ class Stream:
         self.active = threading.Event()
         # Set once the Audiohook session has ended.
         self.stopped = threading.Event()
+        # Monotonic timestamp when the current stream generator started.
+        self._stream_start_monotonic = None
 
     def resume(self):
         """Re-open the stream after an Audiohook "resumed" message."""
@@ -176,6 +182,19 @@ class Stream:
                 self.speech_end_offset,
             )
             return None
+        if (
+            self._stream_start_monotonic is not None
+            and (time.monotonic() - self._stream_start_monotonic)
+            >= SINGLE_STREAM_HARD_CEILING_SECONDS
+        ):
+            elapsed = time.monotonic() - self._stream_start_monotonic
+            logging.info(
+                "Stream reached hard duration ceiling (%.1fs >= %ss) without "
+                "is_final; rotating stream.",
+                elapsed,
+                SINGLE_STREAM_HARD_CEILING_SECONDS,
+            )
+            return None
         try:
             chunk = self._buff.get(block=True, timeout=0.5)
         except queue.Empty:
@@ -199,6 +218,7 @@ class Stream:
         logging.debug("Restart generator")
         self.restart_counter += 1
         self.is_final = False
+        self._stream_start_monotonic = time.monotonic()
         total_processed_time = self.last_start_time + self.is_final_offset
         processed_bytes_length = int(total_processed_time * self._rate) / 1000
         logging.debug(
