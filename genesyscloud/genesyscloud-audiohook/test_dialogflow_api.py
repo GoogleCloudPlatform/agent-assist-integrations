@@ -17,6 +17,8 @@ from unittest.mock import patch, MagicMock
 import os
 import secrets
 import sys
+import threading
+import time
 
 # Set required environment variables before audiohook_config is loaded
 os.environ['API_KEY'] = secrets.token_urlsafe(8)
@@ -79,6 +81,14 @@ class _FakeAborted(Exception):
     pass
 
 
+class _FakeCancelled(Exception):
+    pass
+
+
+class _FakeInternalServerError(Exception):
+    pass
+
+
 mock_exceptions = MagicMock()
 mock_exceptions.OutOfRange = _FakeOutOfRange
 mock_exceptions.FailedPrecondition = _FakeFailedPrecondition
@@ -86,6 +96,8 @@ mock_exceptions.ResourceExhausted = _FakeResourceExhausted
 mock_exceptions.DeadlineExceeded = _FakeDeadlineExceeded
 mock_exceptions.ServiceUnavailable = _FakeServiceUnavailable
 mock_exceptions.Aborted = _FakeAborted
+mock_exceptions.Cancelled = _FakeCancelled
+mock_exceptions.InternalServerError = _FakeInternalServerError
 sys.modules['google.api_core.exceptions'] = mock_exceptions
 sys.modules['google.cloud'] = MagicMock()
 sys.modules['google.cloud.dialogflow_v2beta1'] = MagicMock()
@@ -241,6 +253,7 @@ class TestDialogflowAPI(unittest.TestCase):
         self.assertEqual(api.participants_client.analyze_content.call_count, 3)
 
     def test_streaming_analyze_content_restarts_on_transient_grpc_errors(self):
+        """Immediate transient errors back off (False); long-lived streams restart immediately (True)."""
         api = dialogflow_api.DialogflowAPI()
         mock_stream = MagicMock()
         mock_stream.generator.return_value = iter([b'audio'])
@@ -248,11 +261,171 @@ class TestDialogflowAPI(unittest.TestCase):
         mock_participant.name = 'projects/p/locations/global/conversations/c/participants/p1'
         mock_audio_config = MagicMock()
 
-        for exc_cls in (_FakeDeadlineExceeded, _FakeServiceUnavailable, _FakeAborted):
-            with self.subTest(exception=exc_cls.__name__):
+        for exc_cls in (
+            _FakeDeadlineExceeded,
+            _FakeServiceUnavailable,
+            _FakeAborted,
+            _FakeCancelled,
+        ):
+            # Immediate failure (< MIN_IMMEDIATE_RESTART_DURATION_SECONDS) engages backoff
+            with self.subTest(mode='immediate', exception=exc_cls.__name__), \
+                 patch('dialogflow_api.time.monotonic', side_effect=[100.0, 100.01]):
                 api.participants_client.streaming_analyze_content.side_effect = exc_cls('504 Stream removed')
-                result = api.streaming_analyze_content(mock_stream, mock_participant, mock_audio_config)
-                self.assertTrue(result)
+                self.assertFalse(
+                    api.streaming_analyze_content(mock_stream, mock_participant, mock_audio_config)
+                )
+            # Long-lived stream (>= MIN_IMMEDIATE_RESTART_DURATION_SECONDS) restarts immediately
+            with self.subTest(mode='long_lived', exception=exc_cls.__name__), \
+                 patch('dialogflow_api.time.monotonic', side_effect=[100.0, 105.0]):
+                api.participants_client.streaming_analyze_content.side_effect = exc_cls('504 Stream removed')
+                self.assertTrue(
+                    api.streaming_analyze_content(mock_stream, mock_participant, mock_audio_config)
+                )
+
+        api.participants_client.streaming_analyze_content.side_effect = _FakeInternalServerError('500')
+        self.assertFalse(
+            api.streaming_analyze_content(mock_stream, mock_participant, mock_audio_config)
+        )
+
+    def test_streaming_preserves_speech_end_offset_across_non_recog_and_resets_is_final(self):
+        """Non-recognition replies and regressive offsets must not decrease speech_end_offset."""
+        class _Dur:
+            def __init__(self, sec, usec=0):
+                self.seconds = sec
+                self.microseconds = usec
+
+        class _Recog:
+            def __init__(self, sec, is_final=False):
+                self.speech_end_offset = _Dur(sec)
+                self.is_final = is_final
+                self.transcript = 'hello'
+
+            def __bool__(self):
+                return True
+
+        class _EmptyRecog:
+            def __init__(self):
+                self.speech_end_offset = _Dur(0)
+                self.is_final = False
+                self.transcript = ''
+
+            def __bool__(self):
+                return False
+
+        class _Resp:
+            def __init__(self, recog):
+                self.recognition_result = recog
+
+        api = dialogflow_api.DialogflowAPI()
+        mock_responses = MagicMock()
+        mock_responses.__iter__.return_value = iter([
+            _Resp(_Recog(45, is_final=True)),
+            _Resp(_EmptyRecog()),
+            _Resp(_Recog(48, is_final=False)),
+            _Resp(_Recog(40, is_final=False)),  # out-of-order lower offset must not regress
+        ])
+        api.participants_client.streaming_analyze_content.side_effect = None
+        api.participants_client.streaming_analyze_content.return_value = mock_responses
+
+        audio_stream = MagicMock(speech_end_offset=0, is_final=False, is_final_offset=0)
+        participant = MagicMock()
+        participant.role.name = 'END_USER'
+
+        self.assertTrue(
+            api.streaming_analyze_content(audio_stream, participant, MagicMock())
+        )
+        self.assertEqual(audio_stream.speech_end_offset, 48000)
+        self.assertEqual(audio_stream.is_final_offset, 45000)
+        self.assertFalse(audio_stream.is_final)
+        mock_responses.cancel.assert_called_once()
+        audio_stream.wake.assert_called_once()
+
+    def test_teardown_barrier_cancels_request_generator_without_half_close(self):
+        """Aborting responses cancels and joins the live request generator promptly without trailing empty request."""
+        api = dialogflow_api.DialogflowAPI()
+        yielded_requests = []
+        audio_sent = threading.Event()
+        consumer_done = threading.Event()
+        unblock_audio = threading.Event()
+
+        def _audio_gen(cancel_event=None):
+            yield b'chunk-1'
+            unblock_audio.wait(timeout=2.0)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            yield b'chunk-2'
+
+        audio_stream = MagicMock(speech_end_offset=0, is_final=False, is_final_offset=0)
+        audio_stream.generator.side_effect = _audio_gen
+        audio_stream.wake.side_effect = unblock_audio.set
+
+        def _fake_rpc(requests):
+            def _consume():
+                try:
+                    for req in requests:
+                        yielded_requests.append(req)
+                        if len(yielded_requests) == 2:
+                            audio_sent.set()
+                finally:
+                    consumer_done.set()
+
+            threading.Thread(target=_consume, daemon=True).start()
+            audio_sent.wait(timeout=2.0)
+
+            class _AbortingResponses:
+                def __iter__(self):
+                    raise _FakeDeadlineExceeded('220s timeout')
+
+                def cancel(self):
+                    pass
+
+            return _AbortingResponses()
+
+        api.participants_client.streaming_analyze_content.side_effect = _fake_rpc
+        participant = MagicMock(name='participant')
+        participant.name = 'projects/p/locations/global/conversations/c/participants/p1'
+
+        t0 = time.monotonic()
+        with patch('dialogflow_api.time.monotonic', side_effect=[10.0, 200.0]):
+            result = api.streaming_analyze_content(audio_stream, participant, MagicMock())
+        elapsed = time.monotonic() - t0
+
+        self.assertTrue(result)
+        self.assertTrue(consumer_done.wait(timeout=1.0))
+        self.assertLess(elapsed, 0.4)
+        # Only initial config + chunk-1 yielded; no chunk-2 and no trailing empty half-close request
+        self.assertEqual(len(yielded_requests), 2)
+
+    def test_maintained_streaming_gates_on_wait_for_audio(self):
+        """maintained_streaming_analyze_content does not open gRPC stream while wait_for_audio is False."""
+        api = dialogflow_api.DialogflowAPI()
+        audio_stream = MagicMock(terminate=False, closed=False)
+        calls = {'wait': 0}
+
+        def _wait_for_audio(timeout=1.0):
+            calls['wait'] += 1
+            if calls['wait'] == 1:
+                return False
+            audio_stream.terminate = True
+            return True
+
+        audio_stream.wait_for_audio.side_effect = _wait_for_audio
+        participant = MagicMock()
+        participant.role.name = 'END_USER'
+
+        with patch.object(api, 'streaming_analyze_content', return_value=True) as mock_stream_rpc:
+            api.maintained_streaming_analyze_content(audio_stream, participant, MagicMock())
+
+        self.assertEqual(calls['wait'], 2)
+        mock_stream_rpc.assert_called_once()
+
+    def test_maintained_streaming_guards_none_participant(self):
+        """Returns cleanly instead of crashing if participant creation failed."""
+        api = dialogflow_api.DialogflowAPI()
+        audio_stream = MagicMock(terminate=False, closed=False)
+        with patch('dialogflow_api.logging.error') as mock_err:
+            api.maintained_streaming_analyze_content(audio_stream, None, MagicMock())
+            mock_err.assert_called_once()
 
 
 if __name__ == '__main__':
