@@ -18,21 +18,22 @@ call Agent Assist backend
 import json
 import logging
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from threading import Thread
-from typing import Optional, Tuple
+from datetime import datetime, timedelta
+from threading import Event, Lock, Thread
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 from flask import Blueprint, request
 from flask_sock import Sock
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import FailedPrecondition, NotFound
 from google.cloud import dialogflow_v2beta1 as dialogflow
 from simple_websocket import ConnectionClosed, Server
 
 from audio_stream import Stream
 from audiohook import DEFAULT_CONVERSATION_ID, AudioHook
-from audiohook_config import config, get_project_number
+from audiohook_config import config, get_conversation_timezone, get_project_number
 from auth import verify_signature
 from dialogflow_api import (DialogflowAPI, await_redis, create_conversation_name,
                             store_conversation_mapping, find_participant_by_role, location_id, project)
@@ -58,6 +59,63 @@ class OpenConversationState:
     user_thread: Thread
     conversation_name: str
     is_opened: bool
+    conversation_completed: bool = field(default=False)
+    completion_lock: Any = field(default_factory=Lock, repr=False, compare=False)
+
+
+def _safe_ws_send(
+    ws: Server,
+    ws_lock: Optional[Lock],
+    close_event: Optional[Event],
+    message_factory: Callable[[], dict],
+    close_after_send: bool = False,
+) -> bool:
+    """Serializes AudioHook sequence generation and ws.send() under ws_lock."""
+    lock_ctx = ws_lock if ws_lock is not None else nullcontext()
+    with lock_ctx:
+        if close_event is not None and close_event.is_set():
+            return False
+        try:
+            ws.send(json.dumps(message_factory()))
+            return True
+        except (ConnectionClosed, OSError) as exc:
+            logging.debug("Skipping ws.send on closed websocket: %s", repr(exc))
+            return False
+        finally:
+            if close_after_send and close_event is not None:
+                close_event.set()
+
+
+def complete_conversation_once(
+    dialogflow_api: Optional[DialogflowAPI],
+    open_conversation_state: Optional[OpenConversationState],
+    fallback_conversation_name: Optional[str] = None,
+) -> None:
+    """Idempotently completes a Dialogflow conversation, skipping probes."""
+    if dialogflow_api is None:
+        return
+    if open_conversation_state is not None:
+        conv_name = open_conversation_state.conversation_name or ""
+        if not conv_name or DEFAULT_CONVERSATION_ID in conv_name:
+            return
+        with open_conversation_state.completion_lock:
+            if open_conversation_state.conversation_completed:
+                return
+            open_conversation_state.conversation_completed = True
+    else:
+        conv_name = fallback_conversation_name or ""
+        if not conv_name or DEFAULT_CONVERSATION_ID in conv_name:
+            return
+    try:
+        dialogflow_api.complete_conversation(conv_name)
+    except (FailedPrecondition, NotFound) as exc:
+        logging.debug(
+            "Conversation %s already completed or missing: %s",
+            repr(conv_name),
+            repr(exc),
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logging.error("Error completing conversation %s: %s", repr(conv_name), repr(exc))
 
 
 def resolve_queue_config(parameters: dict) -> dict:
@@ -96,6 +154,7 @@ def resolve_queue_config(parameters: dict) -> dict:
 
 _DATE_FORMAT = "%Y/%m/%d"
 _DEFAULT_LOB = "default"
+_TIME_FORMAT = "%H:%M"
 _MULTI_REGION_DATASTORE_LOCATIONS = ("global", "us", "eu")
 
 
@@ -123,15 +182,16 @@ def resolve_effective_language_code(conversation_profile) -> str:
 
 
 def build_summarization_context_banner(lob: str) -> str:
-    """Builds a JST relative date banner for summarization context (Message #0)."""
-    jst = timezone(timedelta(hours=9))
-    now_jst = datetime.now(jst)
-    call_date = now_jst.strftime(_DATE_FORMAT)
-    yesterday = (now_jst - timedelta(days=1)).strftime(_DATE_FORMAT)
-    tomorrow = (now_jst + timedelta(days=1)).strftime(_DATE_FORMAT)
+    """Builds a localized date/time banner for summarization context (Message #0)."""
+    now_local = datetime.now(get_conversation_timezone())
+    call_date = now_local.strftime(_DATE_FORMAT)
+    call_time = now_local.strftime(_TIME_FORMAT)
+    yesterday = (now_local - timedelta(days=1)).strftime(_DATE_FORMAT)
+    tomorrow = (now_local + timedelta(days=1)).strftime(_DATE_FORMAT)
     return (
         f"[CONTEXT FOR SUMMARIZATION ONLY: call_date={call_date}, "
-        f"yesterday={yesterday}, tomorrow={tomorrow}, lob={lob.lower()}]"
+        f"call_time={call_time}, yesterday={yesterday}, "
+        f"tomorrow={tomorrow}, lob={lob.lower()}]"
     )
 
 
@@ -315,7 +375,10 @@ def process_open_conversation_message(
         agent_stream: Stream,
         customer_stream: Stream,
         ws: Server,
-        audiohook: AudioHook
+        audiohook: AudioHook,
+        ws_lock: Optional[Lock] = None,
+        close_event: Optional[Event] = None,
+        session_holder: Optional[dict] = None,
 ) -> OpenConversationState:
     """Process "open" message get from Audiohook Monitor, and establish a state
     object for conversation_name, agent_thread, user_thread, and is_opened bool
@@ -360,6 +423,8 @@ def process_open_conversation_message(
             normalized_conversation_id,
             labels={"lob": lob.lower()},
         )
+    if session_holder is not None:
+        session_holder["conversation_name"] = conversation_name
 
     store_conversation_mapping(conversation_id, conversation_name)
 
@@ -406,7 +471,7 @@ def process_open_conversation_message(
     user_thread = Thread(
         target=dialogflow_api.maintained_streaming_analyze_content, args=(
             customer_stream, participant_user, customer_audio_config), daemon=True)
-    ws.send(json.dumps(audiohook.create_opened_message()))
+    _safe_ws_send(ws, ws_lock, close_event, audiohook.create_opened_message)
     return OpenConversationState(
         agent_thread,
         user_thread,
@@ -433,7 +498,9 @@ def process_ongoing_conversation_messages(
         agent_stream: Stream,
         customer_stream: Stream,
         open_conversation_state: OpenConversationState,
-        ws: Server) -> bool:
+        ws: Server,
+        ws_lock: Optional[Lock] = None,
+        close_event: Optional[Event] = None) -> bool:
     """Process string messages that are not "open" and "ping" from Audiohook client through websocket.
 
     Note:
@@ -468,32 +535,38 @@ def process_ongoing_conversation_messages(
             # This "close" is for ending a real conversation
             agent_stream.stop()
             customer_stream.stop()
-            ws.send(json.dumps(audiohook.create_close_message()))
-            try:
-                dialogflow_api.complete_conversation(
-                    open_conversation_state.conversation_name)
-            except Exception as e:
-                logging.error("Error completing conversation %s", repr(e))
+            _safe_ws_send(
+                ws,
+                ws_lock,
+                close_event,
+                audiohook.create_close_message,
+                close_after_send=True,
+            )
+            complete_conversation_once(dialogflow_api, open_conversation_state)
             # wait for the two thread to finish then terminate
             logging.debug("Stop streaming threads for customers and agents")
             return True
         case "discarded":
-            start_time = message.get("START_TIME")
-            duration = message.get("DURATION")
+            raw_params = message.get("parameters")
+            params = raw_params if isinstance(raw_params, dict) else {}
+            start_time = params.get("start") or message.get("START_TIME")
+            duration = params.get("discarded") or message.get("DURATION")
             logging.info(
-                "Currently the audio stream has been paused from %s for about %s second",
+                "Currently the audio stream has been paused from %s for about %s",
                 repr(start_time),
                 repr(duration))
     return False
 
 
 def wait_for_redis_resume(open_conversation_state: OpenConversationState,
-                          audiohook: AudioHook, ws: Server):
+                          audiohook: AudioHook, ws: Server,
+                          ws_lock: Optional[Lock] = None,
+                          close_event: Optional[Event] = None):
     await_redis(
             open_conversation_state.conversation_name)
     # Always send the resume after awaiting the redis, don't stop the audio streaming
-    # event if redis client is not set
-    ws.send(json.dumps(audiohook.create_resume_message()))
+    # even if redis client is not set, unless the websocket has already closed.
+    _safe_ws_send(ws, ws_lock, close_event, audiohook.create_resume_message)
 
 
 @sock.route('/connect')
@@ -559,8 +632,18 @@ def run_audiohook_connection(ws: Server):
         config.rate, chunk_size=config.chunk_size)
     customer_stream = Stream(
         config.rate, chunk_size=config.chunk_size)
+    ws_lock = Lock()
+    close_event = Event()
+    session_holder: dict = {}
     try:
-        handle_audiohook_session(ws, agent_stream, customer_stream)
+        handle_audiohook_session(
+            ws,
+            agent_stream,
+            customer_stream,
+            ws_lock=ws_lock,
+            close_event=close_event,
+            session_holder=session_holder,
+        )
     except ConnectionClosed:
         logging.info("Audiohook client closed the websocket connection")
     except Exception:  # pylint: disable=broad-except
@@ -574,11 +657,18 @@ def run_audiohook_connection(ws: Server):
         logging.exception(
             "Unexpected error in Audiohook session, closing the session")
     finally:
-        # Always stop both streaming threads, whatever ended the session
-        # (close message, client hang-up or an unexpected error), so that
-        # they never outlive the websocket connection.
+        # Always stop both streaming threads and complete any open conversation,
+        # whatever ended the session (close message, abrupt disconnect, or error),
+        # so neither threads nor Dialogflow conversations outlive the websocket.
+        with ws_lock:
+            close_event.set()
         agent_stream.stop()
         customer_stream.stop()
+        complete_conversation_once(
+            session_holder.get("dialogflow_api"),
+            session_holder.get("open_conversation_state"),
+            fallback_conversation_name=session_holder.get("conversation_name"),
+        )
 
 
 def _handle_open_message(
@@ -590,11 +680,14 @@ def _handle_open_message(
     open_conversation_state: Optional[OpenConversationState],
     ws: Server,
     audiohook: AudioHook,
+    ws_lock: Optional[Lock] = None,
+    close_event: Optional[Event] = None,
+    session_holder: Optional[dict] = None,
 ) -> Optional[OpenConversationState]:
     """Handles an AudioHook 'open' control message."""
     if conversation_id == DEFAULT_CONVERSATION_ID:
         logging.debug("Connection Probe, not creating Dialogflow Conversation")
-        ws.send(json.dumps(audiohook.create_opened_message()))
+        _safe_ws_send(ws, ws_lock, close_event, audiohook.create_opened_message)
         return open_conversation_state
     if open_conversation_state is not None:
         return open_conversation_state
@@ -607,11 +700,14 @@ def _handle_open_message(
         customer_stream,
         ws,
         audiohook,
+        ws_lock=ws_lock,
+        close_event=close_event,
+        session_holder=session_holder,
     )
     logging.debug("open conversation message %s ", repr(open_conversation_state))
     await_redis_thread = Thread(
         target=wait_for_redis_resume,
-        args=(open_conversation_state, audiohook, ws),
+        args=(open_conversation_state, audiohook, ws, ws_lock, close_event),
         daemon=True,
     )
     await_redis_thread.start()
@@ -626,6 +722,9 @@ def _handle_text_message(
     customer_stream: Stream,
     open_conversation_state: Optional[OpenConversationState],
     ws: Server,
+    ws_lock: Optional[Lock] = None,
+    close_event: Optional[Event] = None,
+    session_holder: Optional[dict] = None,
 ) -> Tuple[Optional[OpenConversationState], bool]:
     """Parses and dispatches a single JSON control message from AudioHook."""
     try:
@@ -657,13 +756,22 @@ def _handle_text_message(
             open_conversation_state,
             ws,
             audiohook,
+            ws_lock=ws_lock,
+            close_event=close_event,
+            session_holder=session_holder,
         )
         return open_conversation_state, False
     if message_type == "ping":
-        ws.send(json.dumps(audiohook.create_pong_message()))
+        _safe_ws_send(ws, ws_lock, close_event, audiohook.create_pong_message)
         return open_conversation_state, False
     if message_type == "close" and open_conversation_state is None:
-        ws.send(json.dumps(audiohook.create_close_message()))
+        _safe_ws_send(
+            ws,
+            ws_lock,
+            close_event,
+            audiohook.create_close_message,
+            close_after_send=True,
+        )
         return open_conversation_state, True
     if open_conversation_state is not None:
         should_close = process_ongoing_conversation_messages(
@@ -674,6 +782,8 @@ def _handle_text_message(
             customer_stream,
             open_conversation_state,
             ws,
+            ws_lock=ws_lock,
+            close_event=close_event,
         )
         if should_close:
             logging.info("Disconnecting Audiohook with the server")
@@ -682,17 +792,29 @@ def _handle_text_message(
 
 
 def _handle_audio_frame(
-    data: bytes, customer_stream: Stream, agent_stream: Stream
+    data: Optional[bytes], customer_stream: Stream, agent_stream: Stream
 ):
     """Splits interleaved 2-channel 8-bit PCMU audio into customer/agent buffers."""
+    if not data or not isinstance(data, (bytes, bytearray)):
+        return
+    if len(data) % 2 != 0:
+        logging.warning(
+            "Dropping odd-length binary audio frame (%d bytes)", len(data)
+        )
+        return
     array = np.frombuffer(data, dtype=np.int8)
-    reshaped = array.reshape((int(len(array) / 2), 2))
+    reshaped = array.reshape((len(array) // 2, 2))
     customer_stream.fill_buffer(reshaped[:, 0].tobytes())
     agent_stream.fill_buffer(reshaped[:, 1].tobytes())
 
 
 def handle_audiohook_session(
-    ws: Server, agent_stream: Stream, customer_stream: Stream
+    ws: Server,
+    agent_stream: Stream,
+    customer_stream: Stream,
+    ws_lock: Optional[Lock] = None,
+    close_event: Optional[Event] = None,
+    session_holder: Optional[dict] = None,
 ):
     """Receive and process Audiohook messages until the session ends.
 
@@ -703,10 +825,14 @@ def handle_audiohook_session(
     """
     dialogflow_api = DialogflowAPI()
     audiohook = AudioHook()
+    if session_holder is not None:
+        session_holder["dialogflow_api"] = dialogflow_api
     logging.info("Audiohook client connected with the interceptor server")
     open_conversation_state = None
     while True:
         data = ws.receive()
+        if data is None:
+            break
         if isinstance(data, str):
             open_conversation_state, should_break = _handle_text_message(
                 data,
@@ -716,7 +842,12 @@ def handle_audiohook_session(
                 customer_stream,
                 open_conversation_state,
                 ws,
+                ws_lock=ws_lock,
+                close_event=close_event,
+                session_holder=session_holder,
             )
+            if session_holder is not None:
+                session_holder["open_conversation_state"] = open_conversation_state
             if should_break:
                 break
         else:

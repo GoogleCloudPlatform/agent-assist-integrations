@@ -157,7 +157,7 @@ fi
 if [[ "${GCP_PROJECT_NUMBER:-}" =~ ^[0-9]+$ ]]; then
   GKA_RUN_ARGS+=(--set-env-vars "^~^GCP_PROJECT_NUMBER=${GCP_PROJECT_NUMBER}")
 fi
-for var in QUEUE_CONFIG_JSON DATASTORE_ID DATASTORE_LOCATION LANGUAGE_CODE DEFAULT_LOB GKA_BOOST_SPECS_JSON; do
+for var in QUEUE_CONFIG_JSON DATASTORE_ID DATASTORE_LOCATION LANGUAGE_CODE DEFAULT_LOB GKA_BOOST_SPECS_JSON CONVERSATION_TIMEZONE; do
   if [[ -n "${!var:-}" ]]; then
     if [[ "${!var}" == *"~"* ]]; then
       echo "ERROR: ${var} cannot contain '~' (reserved gcloud --set-env-vars delimiter)" >&2
