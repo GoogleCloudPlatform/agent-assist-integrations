@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import ssl
+import threading
 import time
 
 import google.auth
@@ -27,8 +28,10 @@ import redis
 from google.api_core.client_options import ClientOptions
 from google.api_core.exceptions import (
     Aborted,
+    Cancelled,
     DeadlineExceeded,
     FailedPrecondition,
+    InternalServerError,
     OutOfRange,
     ResourceExhausted,
     ServiceUnavailable,
@@ -46,6 +49,9 @@ STREAMING_PAUSED_WAIT_SECONDS = 1.0
 # Bounded exponential backoff between failed StreamingAnalyzeContent calls.
 STREAMING_RETRY_INITIAL_BACKOFF_SECONDS = 1.0
 STREAMING_RETRY_MAX_BACKOFF_SECONDS = 30.0
+# Minimum stream lifetime before a transient gRPC error is eligible for an
+# immediate zero-backoff restart; shorter failures back off to avoid retry storms.
+MIN_IMMEDIATE_RESTART_DURATION_SECONDS = 2.0
 LOCATION_ID_REGEX = r"^projects\/[^/]+\/locations\/([^/]+)"
 
 def get_redis_tls_kwargs(
@@ -168,7 +174,8 @@ def store_conversation_mapping(integration_key: str, conversation_name: str):
         )
     except Exception as e:
         logging.error(
-            "Failed to store conversation name mapping via UI connector: %s",
+            "Failed to store conversation name mapping for %s via UI connector: %s",
+            repr(conversation_name),
             repr(e),
         )
 
@@ -359,6 +366,11 @@ class DialogflowAPI:
         """While the stream is not closed or terminated, maintain a steady call to streaming
         analyze content API endpoint
         """
+        if participant is None:
+            logging.error(
+                "Skipping streaming analyze content: participant is None"
+            )
+            return
         logging.debug("Call streaming analyze content %s, %s",
                       repr(audio_stream.closed), repr(audio_stream.is_final))
         backoff_seconds = STREAMING_RETRY_INITIAL_BACKOFF_SECONDS
@@ -368,6 +380,11 @@ class DialogflowAPI:
                 # terminated instead of busy-spinning, which would hold the
                 # GIL and starve every other call served by this process.
                 audio_stream.active.wait(timeout=STREAMING_PAUSED_WAIT_SECONDS)
+                continue
+            if (
+                hasattr(audio_stream, "wait_for_audio")
+                and not audio_stream.wait_for_audio(timeout=STREAMING_PAUSED_WAIT_SECONDS)
+            ):
                 continue
             try:
                 succeeded = self.streaming_analyze_content(
@@ -390,6 +407,64 @@ class DialogflowAPI:
             backoff_seconds = min(backoff_seconds * 2,
                                   STREAMING_RETRY_MAX_BACKOFF_SECONDS)
 
+    @staticmethod
+    def _update_recognition_state(audio_stream: Stream, participant, recognition_result) -> None:
+        """Updates monotonic speech_end_offset and is_final from a recognition_result."""
+        offset = recognition_result.speech_end_offset
+        offset_ms = int(offset.seconds * 1000 + offset.microseconds / 1000)
+        audio_stream.is_final = bool(recognition_result.is_final)
+        if offset_ms > audio_stream.speech_end_offset:
+            audio_stream.speech_end_offset = offset_ms
+        if recognition_result.is_final:
+            logging.debug(
+                "Final transcript for %s: %s, and is final offset",
+                repr(participant.role.name),
+                repr(recognition_result.transcript),
+            )
+            if offset_ms > audio_stream.is_final_offset:
+                audio_stream.is_final_offset = offset_ms
+        logging.debug(
+            "Role %s: Interim response recognition result transcript: %s, time %s",
+            repr(participant.role.name),
+            repr(recognition_result.transcript),
+            repr(recognition_result.speech_end_offset),
+        )
+
+    @staticmethod
+    def _close_request_iterator(req_iter) -> None:
+        """Closes a suspended request generator so its finally block runs immediately."""
+        if req_iter is None or not hasattr(req_iter, "close"):
+            return
+        try:
+            req_iter.close()
+        except ValueError:
+            # Generator is currently executing on gRPC's request thread;
+            # gen_exited.wait() below will synchronize with its exit.
+            logging.debug("Request generator still executing during teardown; waiting for exit")
+
+    @classmethod
+    def _teardown_stream_rpc(
+        cls,
+        audio_stream: Stream,
+        stream_cancel: threading.Event,
+        gen_started: threading.Event,
+        gen_exited: threading.Event,
+        responses,
+        req_iter=None,
+    ) -> None:
+        """Cancels in-flight request generator and response iterator before restart."""
+        stream_cancel.set()
+        if hasattr(audio_stream, "wake"):
+            audio_stream.wake()
+        if responses is not None and hasattr(responses, "cancel"):
+            try:
+                responses.cancel()
+            except Exception:  # pylint: disable=broad-except
+                logging.debug("Ignoring error cancelling streaming response iterator")
+        if gen_started.is_set() and not gen_exited.is_set():
+            cls._close_request_iterator(req_iter)
+            gen_exited.wait(timeout=0.5)
+
     def streaming_analyze_content(
             self,
             audio_stream: Stream,
@@ -402,47 +477,51 @@ class DialogflowAPI:
             True if the stream ended normally and can be restarted right
             away, False if it failed and should be retried with backoff.
         """
+        stream_cancel = threading.Event()
+        gen_started = threading.Event()
+        gen_exited = threading.Event()
+        responses = None
+        req_iter = None
+        stream_start = time.monotonic()
         try:
             logging.debug("call streaming analyze content for %s", repr(participant))
+            req_iter = self.generator_streaming_analyze_content_request(
+                audio_config,
+                participant,
+                audio_stream,
+                stream_cancel=stream_cancel,
+                gen_started=gen_started,
+                gen_exited=gen_exited,
+            )
             responses = self.participants_client.streaming_analyze_content(
-                requests=self.generator_streaming_analyze_content_request(
-                    audio_config, participant, audio_stream))
+                requests=req_iter)
 
             for response in responses:
-                audio_stream.speech_end_offset = response.recognition_result.speech_end_offset.seconds * 1000
                 logging.debug("%s", repr(response))
                 if not response.recognition_result:
                     continue
-                if response.recognition_result.is_final:
-                    audio_stream.is_final = True
-                    logging.debug(
-                        "Final transcript for %s: %s, and is final offset",
-                        repr(participant.role.name),
-                        repr(response.recognition_result.transcript),
-                    )
-                    offset = response.recognition_result.speech_end_offset
-                    audio_stream.is_final_offset = int(
-                        offset.seconds * 1000 + offset.microseconds / 1000
-                    )
-
-                if response.recognition_result:
-                    logging.debug(
-                        "Role %s: Interim response recognition result transcript: %s, time %s",
-                        repr(participant.role.name),
-                        repr(response.recognition_result.transcript),
-                        repr(response.recognition_result.speech_end_offset))
+                self._update_recognition_state(
+                    audio_stream, participant, response.recognition_result
+                )
 
         except OutOfRange as e:
             logging.warning(
                 "The single audio stream exceeded maximum duration restrictions %s ", repr(e))
             # return to restart the stream.
             return True
-        except (DeadlineExceeded, ServiceUnavailable, Aborted) as e:
+        except (DeadlineExceeded, ServiceUnavailable, Aborted, Cancelled) as e:
+            elapsed = time.monotonic() - stream_start
             logging.warning(
-                "Transient gRPC error in StreamingAnalyzeContent (%s); restarting stream.",
+                "Transient gRPC error in StreamingAnalyzeContent after %.2fs (%s); restarting stream.",
+                elapsed,
                 repr(e))
-            # return to restart the stream without killing the participant thread.
-            return True
+            # Restart immediately if the stream ran normally; back off on rapid failures.
+            return elapsed >= MIN_IMMEDIATE_RESTART_DURATION_SECONDS
+        except InternalServerError as e:
+            logging.warning(
+                "Internal server error in StreamingAnalyzeContent (%s); retrying with backoff.",
+                repr(e))
+            return False
         except FailedPrecondition as e:
             # Do not close the stream here: a closed stream is only re-opened
             # by the next "resumed" message, which may never come. Let the
@@ -454,6 +533,10 @@ class DialogflowAPI:
             logging.warning(
                 "Exceed quota for calling streaming analyze content %s ", repr(e))
             return False
+        finally:
+            self._teardown_stream_rpc(
+                audio_stream, stream_cancel, gen_started, gen_exited, responses, req_iter=req_iter
+            )
         return True
 
     def complete_conversation(self, conversation_name: str):
@@ -468,48 +551,57 @@ class DialogflowAPI:
             self,
             audio_config: dialogflow.InputAudioConfig,
             participant: dialogflow.Participant,
-            audio_stream: Stream):
+            audio_stream: Stream,
+            stream_cancel: threading.Event | None = None,
+            gen_started: threading.Event | None = None,
+            gen_exited: threading.Event | None = None):
         """Generates and return an iterator for StreamingAnalyzeContentRequest,
         The first request should only include the input_audio_config
         And the following request contains the audio chunks as input_audio.
         The last request does not have any input_audio or input_audio_config and indicates that
         the server side is half-closing the streaming
-
-        Args:
-            audio_config (dialogflow.InputAudioConfig): Input for Speech Recognizer
-            https://cloud.google.com/dialogflow/es/docs/reference/rest/v2beta1/InputAudioConfig
-            participant (dialogflow.Participant): Participant for the Dialogflow API call
-            audio_queue (asyncio.Queue): Queue to store the audio binary stream
-
-        Yields:
-            _type_: first filed the audio config, and then yield the binary data.
         """
-        # Sending audio_config for participant
-        enable_debugging_info = config.log_level.upper() == "DEBUG"
-        generator = audio_stream.generator()
-        yield dialogflow.StreamingAnalyzeContentRequest(
-            participant=participant.name,
-            audio_config=audio_config,
-            enable_debugging_info=enable_debugging_info,
-            output_multiple_utterances=True,
-        )
-
-        for content in generator:
-            # next audio chunks to streaming_analyze_content
+        if gen_started is not None:
+            gen_started.set()
+        try:
+            if stream_cancel is not None and stream_cancel.is_set():
+                return
+            # Sending audio_config for participant
+            enable_debugging_info = config.log_level.upper() == "DEBUG"
+            generator = (
+                audio_stream.generator(cancel_event=stream_cancel)
+                if stream_cancel is not None
+                else audio_stream.generator()
+            )
             yield dialogflow.StreamingAnalyzeContentRequest(
-                input_audio=content,
+                participant=participant.name,
+                audio_config=audio_config,
                 enable_debugging_info=enable_debugging_info,
                 output_multiple_utterances=True,
             )
 
-        logging.info(
-            "Participant: %s, streaming analyze content request, end streaming yield an empty request ",
-            repr(participant.name))
-        yield dialogflow.StreamingAnalyzeContentRequest(
-            enable_debugging_info=enable_debugging_info,
-        )
-        logging.debug(
-            "Ending the current audio stream session, start new session")
+            for content in generator:
+                if stream_cancel is not None and stream_cancel.is_set():
+                    break
+                # next audio chunks to streaming_analyze_content
+                yield dialogflow.StreamingAnalyzeContentRequest(
+                    input_audio=content,
+                    enable_debugging_info=enable_debugging_info,
+                    output_multiple_utterances=True,
+                )
+
+            if stream_cancel is None or not stream_cancel.is_set():
+                logging.info(
+                    "Participant: %s, streaming analyze content request, end streaming yield an empty request ",
+                    repr(participant.name))
+                yield dialogflow.StreamingAnalyzeContentRequest(
+                    enable_debugging_info=enable_debugging_info,
+                )
+            logging.debug(
+                "Ending the current audio stream session, start new session")
+        finally:
+            if gen_exited is not None:
+                gen_exited.set()
 
 
 def await_redis(conversation_name: str) -> bool:

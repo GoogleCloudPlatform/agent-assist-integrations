@@ -25,10 +25,14 @@ import google.cloud.dialogflow_v2beta1 as dialogflow
 from audiohook_config import config
 
 MAX_BUFFER_SECONDS = 10
+MAX_DRAIN_BYTES = 6400
+QUEUE_POLL_TIMEOUT_SECONDS = 0.2
 SINGLE_STREAM_MAX_DURATION = 90000
 # Hard wall-clock ceiling (seconds) to force a clean half-close and stream
-# rotation even if STT never emits is_final (well below the 300s gRPC limit).
-SINGLE_STREAM_HARD_CEILING_SECONDS = 240
+# rotation even if STT never emits is_final. Must stay well below the
+# Dialogflow Python SDK ParticipantsTransport default_timeout (220.0s).
+SINGLE_STREAM_HARD_CEILING_SECONDS = 180
+_WAKE_SENTINEL = b""
 class Stream:
     """Opens a stream as a generator yielding the audio chunks.
     The generator method returns an iterator that contains subsequent audio
@@ -46,17 +50,17 @@ class Stream:
         # Count the number of times the stream analyze content restarts.
         self.restart_counter = 0
         self.last_start_time = 0
-        self.terminate = False
         self.total_input_audio_time = 0
         # Time end of the last is_final in millisecond since last_start_time.
         self.is_final_offset = 0
-        # Time end of the interim result speech end offset in second
+        # Time end of the interim result speech end offset in milliseconds.
         self.speech_end_offset = 0
-        # Save the audio chunks generated from the start of the audio stream for
-        # replay after restart.
+        # Save the most recent lookback window of audio chunks for replay after restart.
         # stt model
         self.stt_model = "chirp_3"
         self.audio_input_chunks = []
+        self.total_audio_bytes_sent = 0
+        self._retained_audio_bytes = 0
         self.new_stream = True
         # Only MULAW audio encodings are currently supported in Audiohook
         # Monitor
@@ -67,20 +71,53 @@ class Stream:
         # while it is paused. Streaming threads wait on it instead of
         # busy-spinning while the stream is closed.
         self.active = threading.Event()
+        # Set when non-empty audio bytes are queued in _buff.
+        self._has_audio = threading.Event()
         # Set once the Audiohook session has ended.
         self.stopped = threading.Event()
         # Monotonic timestamp when the current stream generator started.
         self._stream_start_monotonic = None
 
+    def wake(self):
+        """Unblocks a thread waiting on _buff.get() without closing the stream."""
+        self._buff.put(_WAKE_SENTINEL)
+
+    def _decrement_buffer_bytes(self, amount: int) -> None:
+        """Decrements buffer_byte_size under _lock and clears _has_audio when empty."""
+        with self._lock:
+            self.buffer_byte_size = max(0, self.buffer_byte_size - amount)
+            if self.buffer_byte_size == 0 and not self.closed and not self.terminate:
+                self._has_audio.clear()
+
+    def wait_for_audio(self, timeout: float = 0.5) -> bool:
+        """Waits until real audio bytes are queued or the stream is paused/stopped."""
+        with self._lock:
+            if self.closed or self.terminate:
+                return False
+            if self.buffer_byte_size > 0:
+                return True
+            self._has_audio.clear()
+        self._has_audio.wait(timeout=timeout)
+        with self._lock:
+            return not self.closed and not self.terminate and self.buffer_byte_size > 0
+
     def resume(self):
         """Re-open the stream after an Audiohook "resumed" message."""
-        self.closed = False
+        with self._lock:
+            self.closed = False
+            if self.buffer_byte_size == 0:
+                self._has_audio.clear()
+            else:
+                self._has_audio.set()
         self.active.set()
 
     def pause(self):
         """Close the current stream after an Audiohook "paused" message."""
-        self.closed = True
+        with self._lock:
+            self.closed = True
+            self._has_audio.set()
         self.active.clear()
+        self.wake()
 
     def stop(self):
         """Permanently stop the stream when the Audiohook session ends.
@@ -88,27 +125,38 @@ class Stream:
         Safe to call more than once. Wakes up any waiting streaming thread;
         the audio generator exits on its next closed check.
         """
-        self.closed = True
-        self.terminate = True
+        with self._lock:
+            self.closed = True
+            self.terminate = True
+            self._has_audio.set()
         self.stopped.set()
         self.active.set()
+        self.wake()
 
     def fill_buffer(self, in_data):
         """Append audio data to buffer if not full"""
-
+        if not in_data:
+            return
         with self._lock:
             self._buff.put(in_data)
             self.buffer_byte_size += len(in_data)
+            self._has_audio.set()
             # Drop excessive audio if buffer exceeds 10 seconds (approx 80KB for 8kHz MULAW)
             max_buffer_bytes = MAX_BUFFER_SECONDS * self._rate
-        
-            while self.buffer_byte_size > max_buffer_bytes:       
+
+            while self.buffer_byte_size > max_buffer_bytes:
                 try:
                     dropped_chunk = self._buff.get_nowait()
                     if dropped_chunk:
-                        self.buffer_byte_size -= len(dropped_chunk)
+                        self.buffer_byte_size = max(
+                            0, self.buffer_byte_size - len(dropped_chunk)
+                        )
                 except queue.Empty:
-                    logging.debug("Buffer size: %s, max buffer size: %s", repr(self.buffer_byte_size), repr(max_buffer_bytes))
+                    logging.debug(
+                        "Buffer size: %s, max buffer size: %s",
+                        repr(self.buffer_byte_size),
+                        repr(max_buffer_bytes),
+                    )
                     break
     def define_audio_config(
             self,
@@ -131,17 +179,40 @@ class Stream:
         logging.debug("Input audio config %s ", audio_input_config)
         return audio_input_config
 
+    def _record_audio_chunks(self, chunks):
+        """Appends chunks to rolling lookback list bounded by max_lookback * rate."""
+        max_lookback_bytes = max(0, int(config.max_lookback * self._rate))
+        for chunk in chunks:
+            chunk_len = len(chunk)
+            self.total_audio_bytes_sent += chunk_len
+            if max_lookback_bytes == 0:
+                continue
+            retained_chunk = (
+                chunk[-max_lookback_bytes:]
+                if chunk_len > max_lookback_bytes
+                else chunk
+            )
+            self.audio_input_chunks.append(retained_chunk)
+            self._retained_audio_bytes += len(retained_chunk)
+        while self._retained_audio_bytes > max_lookback_bytes and self.audio_input_chunks:
+            oldest = self.audio_input_chunks.pop(0)
+            self._retained_audio_bytes = max(0, self._retained_audio_bytes - len(oldest))
+
     def _get_lookback_bytes(self, processed_bytes_length):
         """Returns unprocessed lookback audio bytes when restarting non-chirp_3 streams."""
         if processed_bytes_length == 0 or self.stt_model == "chirp_3":
             return b""
         audio_bytes = b"".join(self.audio_input_chunks)
-        # Lookback for unprocessed audio data.
-        # ApproximatesBytes = Rate(Sample per Second) * Duration(Seconds) *  BitRate(Bits per Sample) / 8
+        if not audio_bytes:
+            return b""
+        # Lookback for unprocessed audio data using monotonic total bytes sent.
+        # ApproximatesBytes = Rate(Sample per Second) * Duration(Seconds) * BitRate(Bits per Sample) / 8
         # reference https://en.wikipedia.org/wiki/G.711
+        unprocessed_length = int(self.total_audio_bytes_sent - processed_bytes_length)
         need_to_process_length = min(
-            int(len(audio_bytes) - processed_bytes_length),
+            unprocessed_length,
             int(config.max_lookback * self._rate),
+            len(audio_bytes),
         )
         if need_to_process_length <= 0:
             return b""
@@ -149,20 +220,21 @@ class Stream:
         logging.debug(
             "Sending need to process bytes length %s, total audio byte length %s, processed byte length %s ",
             len(need_to_process_bytes),
-            len(audio_bytes),
+            self.total_audio_bytes_sent,
             processed_bytes_length,
         )
         return need_to_process_bytes
 
     def _drain_queued_chunks(self, first_chunk):
-        """Drains remaining queued audio chunks after a blocking get().
+        """Drains remaining queued audio chunks up to MAX_DRAIN_BYTES.
 
         Returns:
             Tuple of (chunks, stop_stream) where stop_stream is True if a None
             sentinel was encountered.
         """
         data = [first_chunk]
-        while True:
+        drained_bytes = len(first_chunk)
+        while drained_bytes < MAX_DRAIN_BYTES:
             try:
                 chunk = self._buff.get(block=False)
             except queue.Empty:
@@ -170,54 +242,74 @@ class Stream:
             if chunk is None:
                 logging.debug("Remaining chunk is none half close the stream")
                 return data, True
-            with self._lock:
-                self.buffer_byte_size -= len(chunk)
+            if not chunk:
+                continue
+            self._decrement_buffer_bytes(len(chunk))
             data.append(chunk)
+            drained_bytes += len(chunk)
+        return data, False
 
-    def _next_audio_batch(self):
-        """Fetches the next batch of buffered audio bytes, or None to stop."""
+    def _should_rotate_stream(self) -> bool:
+        """Returns True when the current gRPC stream should cleanly half-close."""
         if self.is_final and self.speech_end_offset > SINGLE_STREAM_MAX_DURATION:
             logging.info(
                 "Stream running for > 90s (%s ms), closing current stream.",
                 self.speech_end_offset,
             )
-            return None
-        if (
-            self._stream_start_monotonic is not None
-            and (time.monotonic() - self._stream_start_monotonic)
-            >= SINGLE_STREAM_HARD_CEILING_SECONDS
-        ):
-            elapsed = time.monotonic() - self._stream_start_monotonic
+            return True
+        if self._stream_start_monotonic is None:
+            return False
+        elapsed = time.monotonic() - self._stream_start_monotonic
+        if elapsed >= SINGLE_STREAM_HARD_CEILING_SECONDS:
             logging.info(
                 "Stream reached hard duration ceiling (%.1fs >= %ss) without "
                 "is_final; rotating stream.",
                 elapsed,
                 SINGLE_STREAM_HARD_CEILING_SECONDS,
             )
-            return None
-        try:
-            chunk = self._buff.get(block=True, timeout=0.5)
-        except queue.Empty:
-            logging.debug("queue is empty break the loop and stop generator")
-            return None
-        if chunk is None:
-            logging.debug(
-                "chunk is none half close the stream by stopping generates requests"
-            )
-            return None
-        with self._lock:
-            self.buffer_byte_size -= len(chunk)
-        data, stop_stream = self._drain_queued_chunks(chunk)
-        self.audio_input_chunks.extend(data)
-        if stop_stream:
-            self.closed = True
-        return b"".join(data)
+            return True
+        return False
 
-    def generator(self):
+    def _mark_closed(self) -> None:
+        """Marks the stream closed under _lock and wakes wait_for_audio callers."""
+        with self._lock:
+            self.closed = True
+            self._has_audio.set()
+
+    def _next_audio_batch(self, cancel_event=None):
+        """Fetches the next batch of buffered audio bytes, or None to stop."""
+        while not self.closed and not self.terminate:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if self._should_rotate_stream():
+                return None
+            try:
+                chunk = self._buff.get(block=True, timeout=QUEUE_POLL_TIMEOUT_SECONDS)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                logging.debug(
+                    "chunk is none half close the stream by stopping generates requests"
+                )
+                return None
+            if not chunk:
+                continue
+            self._decrement_buffer_bytes(len(chunk))
+            data, stop_stream = self._drain_queued_chunks(chunk)
+            self._record_audio_chunks(data)
+            if stop_stream:
+                self._mark_closed()
+            return b"".join(data)
+        return None
+
+    def generator(self, cancel_event=None):
         """Stream Audio from Genesys Audiohook Monitor to API and to local buffer"""
+        if cancel_event is not None and cancel_event.is_set():
+            return
         logging.debug("Restart generator")
         self.restart_counter += 1
         self.is_final = False
+        self.speech_end_offset = 0
         self._stream_start_monotonic = time.monotonic()
         total_processed_time = self.last_start_time + self.is_final_offset
         processed_bytes_length = int(total_processed_time * self._rate) / 1000
@@ -242,7 +334,7 @@ class Stream:
 
         try:
             while not self.closed:
-                batch = self._next_audio_batch()
+                batch = self._next_audio_batch(cancel_event=cancel_event)
                 if batch is None:
                     return
                 if batch:

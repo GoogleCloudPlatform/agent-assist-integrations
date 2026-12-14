@@ -22,7 +22,9 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import timedelta, timezone, tzinfo
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,7 @@ class AudiohookConfig:
     datastore_location: Optional[str] = field(default=None)
     gka_boost_specs: List[Dict[str, Any]] = field(default_factory=parse_gka_boost_specs)
     language_code: str = field(default="ja")
+    conversation_timezone: str = field(default="Asia/Tokyo")
     api_key: Optional[str] = field(default=None)
     client_secret: Optional[str] = field(default=None)
     log_level: str = field(default='INFO')
@@ -187,7 +190,24 @@ config = AudiohookConfig(
     datastore_id=os.environ.get("DATASTORE_ID"),
     datastore_location=os.environ.get("DATASTORE_LOCATION"),
     language_code=os.environ.get("LANGUAGE_CODE", "ja"),
+    conversation_timezone=os.environ.get("CONVERSATION_TIMEZONE", "Asia/Tokyo"),
 )
+
+
+_DEFAULT_FALLBACK_TZ = timezone(timedelta(hours=9))
+
+
+def get_conversation_timezone() -> tzinfo:
+    """Returns the configured IANA timezone for Message #0 banners (default Asia/Tokyo)."""
+    tz_name = (config.conversation_timezone or "").strip() or "Asia/Tokyo"
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        logger.warning(
+            "Invalid CONVERSATION_TIMEZONE=%s; falling back to UTC+09:00",
+            repr(tz_name),
+        )
+        return _DEFAULT_FALLBACK_TZ
 
 _METADATA_RETRY_COOLDOWN_SECONDS = 60.0
 _project_number_lock = threading.Lock()
