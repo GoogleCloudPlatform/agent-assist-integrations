@@ -424,6 +424,7 @@ else
     --vpc-connector $VPC_CONNECTOR_NAME \
     --clear-network \
     --min-instances=1 \
+    --concurrency=80 \
     --no-cpu-throttling \
     --set-secrets="$CONNECTOR_SECRETS" \
     --set-env-vars REDISHOST=$REDIS_HOST \
@@ -477,6 +478,7 @@ else
     --clear-network \
     --ingress=internal \
     --min-instances=1 \
+    --concurrency=80 \
     --no-cpu-throttling \
     --set-secrets="$INTERCEPTOR_SECRETS" \
     --set-env-vars REDISHOST=$REDIS_HOST \
