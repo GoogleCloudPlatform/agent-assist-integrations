@@ -202,11 +202,11 @@ jobs:
         run: |
           set -euo pipefail
           tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/trivy-scan.XXXXXX")"
-          cache_dir="${tmp_dir}/cache"
-          mkdir -p "$cache_dir"
+          cache_vol="trivy-cache-${GITHUB_RUN_ID:-local}-$$"
           images=()
           cleanup() {
             rm -rf "$tmp_dir"
+            docker volume rm -f "$cache_vol" >/dev/null 2>&1 || true
             for i in "${images[@]}"; do
               docker rmi -f "$i" >/dev/null 2>&1 || true
             done
@@ -235,7 +235,7 @@ jobs:
             docker build -q -t "$img" "$ctx"
             docker save "$img" -o "$tar_file"
             docker run --rm \
-              -v "${cache_dir}:/root/.cache" \
+              -v "${cache_vol}:/root/.cache" \
               -v "${tmp_dir}:/scan:ro" \
               aquasec/trivy:latest image \
               --input "/scan/${svc}.tar" \
