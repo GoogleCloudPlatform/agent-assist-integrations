@@ -104,6 +104,7 @@ def check_salesforce_lwc_token(token):
             repr(user_info_resp.status_code),
             repr(user_info_resp.reason),
         )
+    return False
 
 
 def check_genesyscloud_token(token):

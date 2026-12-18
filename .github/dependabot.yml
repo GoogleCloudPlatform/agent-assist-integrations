@@ -37,6 +37,8 @@ updates:
       - "/salesforce/canvas"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
