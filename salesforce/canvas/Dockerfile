@@ -14,7 +14,7 @@
 
 # Use the official Node.js 22 LTS slim image (patched against CVE-2026-111497).
 # https://hub.docker.com/_/node
-FROM node:22-slim AS builder
+FROM node:25-slim AS builder
 
 WORKDIR /usr/src/app
 COPY package*.json ./
@@ -22,7 +22,7 @@ RUN npm ci
 COPY . .
 RUN npm run build && npm prune --omit=dev
 
-FROM node:22-slim
+FROM node:25-slim
 
 # Apply OS security updates and remove unused package managers (npm/corepack/yarn)
 # from the production runtime image to eliminate build-tool CVEs.
