@@ -14,19 +14,32 @@
 
 FROM python:3.15-slim
 
-ENV APP_HOME /app
+# Apply available OS security updates.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV APP_HOME=/app
+ENV PORT=8080
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR $APP_HOME
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt \
+    && python -m pip uninstall -y pip setuptools
 
 COPY . ./
 
-RUN useradd -m appuser && chown -R appuser /app
+# Run as a dedicated non-root user with read-only access to application code.
+RUN groupadd --system appuser \
+    && useradd --system --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+    && chmod -R a+rX "$APP_HOME"
 USER appuser
 
-ENV PORT=8080
-CMD gunicorn --no-control-socket --bind :$PORT --workers 2 --threads 8 --timeout 0 main:app
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8080\")}/', timeout=3)" || exit 1
+
+CMD exec gunicorn --no-control-socket --bind :$PORT --workers 2 --threads 8 --timeout 0 main:app

@@ -62,6 +62,9 @@ on:
         default: false
         description: Overwrite config set by Admin UI Panel?
 
+permissions:
+  contents: read
+
 concurrency:
   group: flex-deploy-${{ inputs.environment || github.event.inputs.environment }}
 

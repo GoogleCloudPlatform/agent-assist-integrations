@@ -338,8 +338,10 @@ else
 fi
 
 # Record redis instance information for later service deployment.
-export REDIS_HOST=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(host)'`
-export REDIS_PORT=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(port)'`
+REDIS_HOST=$(gcloud redis instances describe "$REDIS_INSTANCE_ID" --region "$SERVICE_REGION" --format 'value(host)')
+export REDIS_HOST
+REDIS_PORT=$(gcloud redis instances describe "$REDIS_INSTANCE_ID" --region "$SERVICE_REGION" --format 'value(port)')
+export REDIS_PORT
 
 # Export Memorystore Server CA certificate(s) and AUTH string to Secret Manager
 # and mount them on Cloud Run services in separate subdirectories.

@@ -14,6 +14,8 @@ on:
       - "aa-integration-backend/platforms/five9/mediastream-http/**"
       - "genesyscloud/genesyscloud-audiohook/**"
       - "genesyscloud/frontend/**"
+      - "liveperson/proxy-server/**"
+      - "salesforce/canvas/**"
       - "scripts/docker_smoke_test.sh"
       - ".github/workflows/container-smoke-tests.yml"
   push:
@@ -30,6 +32,8 @@ on:
       - "aa-integration-backend/platforms/five9/mediastream-http/**"
       - "genesyscloud/genesyscloud-audiohook/**"
       - "genesyscloud/frontend/**"
+      - "liveperson/proxy-server/**"
+      - "salesforce/canvas/**"
       - "scripts/docker_smoke_test.sh"
       - ".github/workflows/container-smoke-tests.yml"
   workflow_dispatch:
@@ -44,6 +48,8 @@ on:
           - backend
           - five9
           - genesyscloud
+          - liveperson
+          - salesforce
 
 permissions:
   contents: read
@@ -63,14 +69,16 @@ jobs:
       five9-http: ${{ steps.filter.outputs.five9-http }}
       genesyscloud-audiohook: ${{ steps.filter.outputs.genesyscloud-audiohook }}
       genesyscloud-frontend: ${{ steps.filter.outputs.genesyscloud-frontend }}
+      liveperson-proxy: ${{ steps.filter.outputs.liveperson-proxy }}
+      salesforce-canvas: ${{ steps.filter.outputs.salesforce-canvas }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Filter Changed Paths
-        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
@@ -103,6 +111,14 @@ jobs:
               - 'genesyscloud/frontend/**'
               - 'scripts/docker_smoke_test.sh'
               - '.github/workflows/container-smoke-tests.yml'
+            liveperson-proxy:
+              - 'liveperson/proxy-server/**'
+              - 'scripts/docker_smoke_test.sh'
+              - '.github/workflows/container-smoke-tests.yml'
+            salesforce-canvas:
+              - 'salesforce/canvas/**'
+              - 'scripts/docker_smoke_test.sh'
+              - '.github/workflows/container-smoke-tests.yml'
 
   smoke-backend:
     name: Docker Smoke — Core Backend
@@ -115,7 +131,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -145,7 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -175,7 +191,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -191,5 +207,42 @@ jobs:
             targets=()
             [ "$RUN_AUDIOHOOK" = "true" ] && targets+=(genesyscloud-audiohook)
             [ "$RUN_FRONTEND" = "true" ] && targets+=(genesyscloud-frontend)
+            ./scripts/docker_smoke_test.sh "${targets[@]}"
+          fi
+
+  smoke-node-platforms:
+    name: Docker Smoke — LivePerson & Salesforce Canvas
+    needs: changes
+    if: >-
+      needs.changes.outputs.liveperson-proxy == 'true' ||
+      needs.changes.outputs.salesforce-canvas == 'true' ||
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.target == 'all' || inputs.target == 'liveperson' || inputs.target == 'salesforce'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and Boot Affected Node Platform Containers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+          RUN_LIVEPERSON: ${{ needs.changes.outputs.liveperson-proxy }}
+          RUN_CANVAS: ${{ needs.changes.outputs.salesforce-canvas }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_TARGET" = "liveperson" ]; then
+              ./scripts/docker_smoke_test.sh liveperson
+            elif [ "$INPUT_TARGET" = "salesforce" ]; then
+              ./scripts/docker_smoke_test.sh salesforce
+            else
+              ./scripts/docker_smoke_test.sh liveperson salesforce
+            fi
+          else
+            targets=()
+            [ "$RUN_LIVEPERSON" = "true" ] && targets+=(liveperson-proxy)
+            [ "$RUN_CANVAS" = "true" ] && targets+=(salesforce-canvas)
             ./scripts/docker_smoke_test.sh "${targets[@]}"
           fi

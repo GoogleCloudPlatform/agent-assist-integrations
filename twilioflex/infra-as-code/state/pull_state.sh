@@ -18,6 +18,7 @@ set -e
 echo "Trying to import Terraform State for $ENVIRONMENT"
 echo "### Job Results "
 
+# shellcheck source=./config.sh
 source ./config.sh
 
 echo "terraform state service name: $tfstate_service_name" >>$GITHUB_STEP_SUMMARY
@@ -53,7 +54,7 @@ if [ -n "$tfstate_bucket" ]; then
 				echo "   - :x: Unable to decrypt existing terraform state file $item. If you just updated from the upstream template, this may be intentional!" >>$GITHUB_STEP_SUMMARY
 				rm -f "../terraform/environments/default/$item"
 			else
-				echo "$openssl_output   - :white_check_mark: Existing terraform state file $item retrieved" >>$GITHUB_STEP_SUMMARY
+				echo "   - :white_check_mark: Existing terraform state file $item retrieved" >>"$GITHUB_STEP_SUMMARY"
 			fi
 			rm -f "$full_item_name"
 			rm -f "$item.enc"

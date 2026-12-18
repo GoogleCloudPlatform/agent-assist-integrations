@@ -7,6 +7,49 @@
 #   cooldown so dependencies land in a single batched PR per manifest directory.
 version: 2
 updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/aa-integration-backend/cloud-pubsub-interceptor"
+      - "/aa-integration-backend/platforms/five9/mediastream-grpc"
+      - "/aa-integration-backend/platforms/five9/mediastream-grpc/test/locust_load_test"
+      - "/aa-integration-backend/platforms/five9/mediastream-http"
+      - "/aa-integration-backend/ui-connector"
+      - "/genesyscloud/frontend"
+      - "/genesyscloud/genesyscloud-audiohook"
+      - "/liveperson/proxy-server"
+      - "/salesforce/canvas"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(docker)"
+    groups:
+      docker-base-images:
+        patterns:
+          - "*"
+
   - package-ecosystem: "pip"
     directories:
       - "/**/*"

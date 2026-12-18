@@ -1,0 +1,393 @@
+name: Security Scans (Checkov, Bandit, Semgrep, Trivy & ShellCheck)
+
+on:
+  pull_request:
+    paths:
+      - "**/Dockerfile"
+      - "**/*.dockerignore"
+      - "**/*.tf"
+      - "**/*.py"
+      - "**/*.js"
+      - "**/*.ts"
+      - "**/*.sh"
+      - "**/requirements.txt"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - ".github/dependabot.yml"
+      - ".github/workflows/**"
+  push:
+    branches: ["main"]
+    paths:
+      - "**/Dockerfile"
+      - "**/*.dockerignore"
+      - "**/*.tf"
+      - "**/*.py"
+      - "**/*.js"
+      - "**/*.ts"
+      - "**/*.sh"
+      - "**/requirements.txt"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - ".github/dependabot.yml"
+      - ".github/workflows/**"
+  schedule:
+    # Weekly full scan to catch newly disclosed base-image and lockfile CVEs on main.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checkov:
+    name: Checkov (Prisma Cloud Dockerfile, Secrets & Actions — Blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Checkov
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP:-/tmp}/checkov-venv"
+          if python3 -m venv "$venv_dir" 2>/dev/null; then
+            "$venv_dir/bin/pip" install --quiet checkov
+            echo "$venv_dir/bin" >> "$GITHUB_PATH"
+          else
+            python3 -m pip install --user --break-system-packages --quiet checkov
+            python3 -m site --user-base | awk '{print $0 "/bin"}' >> "$GITHUB_PATH"
+          fi
+
+      - name: Checkov — Dockerfiles, Secrets & GitHub Actions (Repo-Wide Blocking)
+        run: |
+          checkov \
+            -d . \
+            --framework dockerfile secrets github_actions \
+            --skip-check CKV_GHA_7 \
+            --compact --quiet \
+            --skip-path custom-actions \
+            --skip-path node_modules \
+            --skip-path htmlcov \
+            --skip-path .pytest_cache \
+            --skip-path .terraform \
+            --skip-path .venv \
+            --skip-path build
+
+      - name: Checkov — Reference Terraform IaC (Advisory)
+        run: |
+          set +e
+          checkov \
+            -d aa-integration-backend/terraform \
+            -d twilioflex \
+            --framework terraform \
+            --compact --quiet \
+            --skip-path node_modules \
+            --skip-path .terraform \
+            --skip-path .venv \
+            --skip-path build > checkov-advisory.log 2>&1
+          rc=$?
+          cat checkov-advisory.log
+          if [ "$rc" -ne 0 ]; then
+            failed_count=$(grep -c '^Check: ' checkov-advisory.log || true)
+            echo "::warning title=Checkov Terraform Advisory::${failed_count} reference Terraform IaC finding(s) (non-blocking; see job summary)."
+            {
+              echo "### ⚠️ Checkov Reference Terraform IaC Findings (${failed_count})"
+              echo "<details><summary>View Checkov Terraform findings</summary>"
+              echo ""
+              echo '```text'
+              grep -E '^(terraform) scan results:|Passed checks:|Check: |\t(FAILED|File:)' checkov-advisory.log | head -n 120
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -f checkov-advisory.log
+
+  bandit:
+    name: Bandit (Python SAST — Repo-Wide Blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Bandit
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP:-/tmp}/bandit-venv"
+          if python3 -m venv "$venv_dir" 2>/dev/null; then
+            "$venv_dir/bin/pip" install --quiet bandit
+            echo "$venv_dir/bin" >> "$GITHUB_PATH"
+          else
+            python3 -m pip install --user --break-system-packages --quiet bandit
+            python3 -m site --user-base | awk '{print $0 "/bin"}' >> "$GITHUB_PATH"
+          fi
+
+      - name: Bandit — Backend & Platforms (Blocking, Medium+ Severity)
+        run: |
+          bandit -r aa-integration-backend genesyscloud \
+            -x '*/build/*,*/.venv/*,*/node_modules/*,*_test.py,test_*.py,unit_test.py,*_pb2.py,*_pb2_grpc.py' \
+            -ll
+
+  semgrep:
+    name: Semgrep CE (Multi-Language SAST — Repo-Wide Blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Semgrep
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP:-/tmp}/semgrep-venv"
+          if python3 -m venv "$venv_dir" 2>/dev/null; then
+            "$venv_dir/bin/pip" install --quiet semgrep
+            echo "$venv_dir/bin" >> "$GITHUB_PATH"
+          else
+            python3 -m pip install --user --break-system-packages --quiet semgrep
+            python3 -m site --user-base | awk '{print $0 "/bin"}' >> "$GITHUB_PATH"
+          fi
+
+      - name: Semgrep — Backend & Platforms (Blocking)
+        run: |
+          semgrep scan \
+            --config p/python \
+            --config p/javascript \
+            --config p/security-audit \
+            --exclude '*_test.py' \
+            --exclude 'test_*.py' \
+            --exclude 'unit_test.py' \
+            --exclude '*.test.js' \
+            --exclude 'node_modules' \
+            --exclude '.venv' \
+            --exclude 'build' \
+            --exclude 'third_party' \
+            --exclude 'canvas-all.js' \
+            --exclude 'hide-secret-action' \
+            --metrics=off \
+            --error \
+            aa-integration-backend \
+            genesyscloud \
+            liveperson \
+            salesforce \
+            twilioflex
+
+  trivy-lockfiles:
+    name: Trivy Lockfiles (Repo-Wide CVEs — Blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy Lockfile Scan — Repo-Wide (Blocking, Fixable High/Critical)
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            aquasec/trivy:latest fs \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            /src
+
+  trivy-changes:
+    name: Detect Affected Containers for Trivy
+    runs-on: ubuntu-latest
+    outputs:
+      has-images: ${{ steps.matrix.outputs.has-images }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Filter Changed Container Paths
+        if: >-
+          github.event_name != 'schedule' &&
+          github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            ui-connector:
+              - 'aa-integration-backend/ui-connector/**'
+              - '.github/workflows/security-scans.yml'
+            cloud-pubsub-interceptor:
+              - 'aa-integration-backend/cloud-pubsub-interceptor/**'
+              - '.github/workflows/security-scans.yml'
+            five9-grpc:
+              - 'aa-integration-backend/platforms/five9/mediastream-grpc/**'
+              - '.github/workflows/security-scans.yml'
+            five9-grpc-locust:
+              - 'aa-integration-backend/platforms/five9/mediastream-grpc/test/locust_load_test/**'
+              - '.github/workflows/security-scans.yml'
+            five9-http:
+              - 'aa-integration-backend/platforms/five9/mediastream-http/**'
+              - '.github/workflows/security-scans.yml'
+            genesyscloud-audiohook:
+              - 'genesyscloud/genesyscloud-audiohook/**'
+              - '.github/workflows/security-scans.yml'
+            genesyscloud-frontend:
+              - 'genesyscloud/frontend/**'
+              - '.github/workflows/security-scans.yml'
+            liveperson-proxy:
+              - 'liveperson/proxy-server/**'
+              - '.github/workflows/security-scans.yml'
+            salesforce-canvas:
+              - 'salesforce/canvas/**'
+              - '.github/workflows/security-scans.yml'
+
+      - name: Build Trivy Image Matrix
+        id: matrix
+        env:
+          FILTER_UI_CONNECTOR: ${{ steps.filter.outputs.ui-connector }}
+          FILTER_CLOUD_PUBSUB_INTERCEPTOR: ${{ steps.filter.outputs.cloud-pubsub-interceptor }}
+          FILTER_FIVE9_GRPC: ${{ steps.filter.outputs.five9-grpc }}
+          FILTER_FIVE9_GRPC_LOCUST: ${{ steps.filter.outputs.five9-grpc-locust }}
+          FILTER_FIVE9_HTTP: ${{ steps.filter.outputs.five9-http }}
+          FILTER_GENESYSCLOUD_AUDIOHOOK: ${{ steps.filter.outputs.genesyscloud-audiohook }}
+          FILTER_GENESYSCLOUD_FRONTEND: ${{ steps.filter.outputs.genesyscloud-frontend }}
+          FILTER_LIVEPERSON_PROXY: ${{ steps.filter.outputs.liveperson-proxy }}
+          FILTER_SALESFORCE_CANVAS: ${{ steps.filter.outputs.salesforce-canvas }}
+        run: |
+          set -euo pipefail
+          run_all="false"
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] || \
+             [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || \
+             { [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; }; then
+            run_all="true"
+          fi
+
+          items=()
+          add_if_needed() {
+            local svc="$1" ctx="$2" changed="$3"
+            if [ "$run_all" = "true" ] || [ "$changed" = "true" ]; then
+              items+=("{\"svc\":\"${svc}\",\"ctx\":\"${ctx}\"}")
+            fi
+          }
+
+          add_if_needed "ui-connector" "aa-integration-backend/ui-connector" "${FILTER_UI_CONNECTOR:-false}"
+          add_if_needed "cloud-pubsub-interceptor" "aa-integration-backend/cloud-pubsub-interceptor" "${FILTER_CLOUD_PUBSUB_INTERCEPTOR:-false}"
+          add_if_needed "five9-grpc" "aa-integration-backend/platforms/five9/mediastream-grpc" "${FILTER_FIVE9_GRPC:-false}"
+          add_if_needed "five9-grpc-locust" "aa-integration-backend/platforms/five9/mediastream-grpc/test/locust_load_test" "${FILTER_FIVE9_GRPC_LOCUST:-false}"
+          add_if_needed "five9-http" "aa-integration-backend/platforms/five9/mediastream-http" "${FILTER_FIVE9_HTTP:-false}"
+          add_if_needed "genesyscloud-audiohook" "genesyscloud/genesyscloud-audiohook" "${FILTER_GENESYSCLOUD_AUDIOHOOK:-false}"
+          add_if_needed "genesyscloud-frontend" "genesyscloud/frontend" "${FILTER_GENESYSCLOUD_FRONTEND:-false}"
+          add_if_needed "liveperson-proxy" "liveperson/proxy-server" "${FILTER_LIVEPERSON_PROXY:-false}"
+          add_if_needed "salesforce-canvas" "salesforce/canvas" "${FILTER_SALESFORCE_CANVAS:-false}"
+
+          if [ "${#items[@]}" -eq 0 ]; then
+            echo "has-images=false" >> "$GITHUB_OUTPUT"
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+          else
+            IFS=,
+            echo "has-images=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=[${items[*]}]" >> "$GITHUB_OUTPUT"
+          fi
+
+  trivy-images:
+    name: Trivy Image — ${{ matrix.container.svc }} (Blocking)
+    needs: trivy-changes
+    if: needs.trivy-changes.outputs.has-images == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        container: ${{ fromJson(needs.trivy-changes.outputs.matrix) }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and Scan Container Image (Blocking, Fixable High/Critical)
+        env:
+          SVC: ${{ matrix.container.svc }}
+          CTX: ${{ matrix.container.ctx }}
+        run: |
+          set -euo pipefail
+          img="trivy-scan-${SVC}:${GITHUB_RUN_ID:-local}-$$"
+          tmp_dir=""
+          cleanup() {
+            if [ -n "$tmp_dir" ]; then
+              rm -rf "$tmp_dir"
+            fi
+            docker rmi -f "$img" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "=== Building and scanning ${SVC} (${CTX}) ==="
+          docker build -q -t "$img" "$CTX"
+
+          if [ -S /var/run/docker.sock ]; then
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 1 \
+              "$img"
+          else
+            tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/trivy-scan.XXXXXX")"
+            docker save "$img" -o "${tmp_dir}/${SVC}.tar"
+            docker run --rm \
+              -v "${tmp_dir}:/scan:ro" \
+              aquasec/trivy:latest image \
+              --input "/scan/${SVC}.tar" \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 1
+          fi
+
+  shellcheck:
+    name: ShellCheck (All Shell Scripts — Repo-Wide Blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install ShellCheck
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            venv_dir="${RUNNER_TEMP:-/tmp}/shellcheck-venv"
+            if python3 -m venv "$venv_dir" 2>/dev/null; then
+              "$venv_dir/bin/pip" install --quiet shellcheck-py
+              echo "$venv_dir/bin" >> "$GITHUB_PATH"
+            else
+              python3 -m pip install --user --break-system-packages --quiet shellcheck-py
+              python3 -m site --user-base | awk '{print $0 "/bin"}' >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - name: ShellCheck — All Repository Shell Scripts (Blocking)
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            script_dir="$(dirname "$script")"
+            script_base="$(basename "$script")"
+            (cd "$script_dir" && shellcheck -x -S warning "$script_base")
+          done < <(find . -name ".git" -prune -o -name "node_modules" -prune -o -name ".venv" -prune -o -type f -name "*.sh" -print0)

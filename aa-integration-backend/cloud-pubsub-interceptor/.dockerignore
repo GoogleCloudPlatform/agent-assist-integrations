@@ -1,0 +1,27 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local environment / secrets
+*sa-key*.json
+*.json.key
+.env
+.env.*
+*.env
+.venv/
+
+# Version control / CI
+.git
+.github
+
+# Caches, logs, and test files
+.pytest_cache/
+.coverage
+htmlcov/
+test.log
+unit_test.py
+*_test.py
+test_*.py
+tests/

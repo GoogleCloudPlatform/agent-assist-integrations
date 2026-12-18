@@ -22,9 +22,14 @@ from datetime import datetime
 
 from flask import Flask, request
 
-# Cloud run could recognize logging files under '/var/log/' folder
-# Can be overridden via LOGGING_FILE for local testing
-logging.basicConfig(filename=os.environ.get('LOGGING_FILE', '/var/log/test.log'), level=logging.INFO)
+# Default to stderr (captured by Cloud Run / container logging) so non-root
+# containers do not require write access to /var/log. Set LOGGING_FILE to log
+# to a specific writable file path instead.
+_LOGGING_FILE = os.environ.get('LOGGING_FILE')
+if _LOGGING_FILE:
+    logging.basicConfig(filename=_LOGGING_FILE, level=logging.INFO)
+else:
+    logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 
 def get_redis_tls_kwargs(ca_cert_path, ca_cert_pem):
@@ -237,6 +242,12 @@ def cloud_pubsub_handler(request, data_type):
     )
 
 
+@app.route('/status', methods=['GET'])
+def health_check():
+    """Health check endpoint."""
+    return ('OK', 200)
+
+
 @app.route('/human-agent-assistant-event', methods=['POST'])
 def subscribe_suggestions():
     """Receives new human agent assist events from pre-configured dialogflow Pub/Sub topic."""
@@ -267,7 +278,8 @@ def subscribe_new_recognition_result_events():
 
 if __name__ == '__main__':
     PORT = int(os.getenv('PORT')) if os.getenv('PORT') else 8080
+    DEBUG = os.getenv('FLASK_DEBUG', '').lower() == 'true'
 
     # This is used when running locally. Gunicorn is used to run the
     # application on Cloud Run. See entrypoint in Dockerfile.
-    app.run(host='127.0.0.1', port=PORT, debug=True)
+    app.run(host='127.0.0.1', port=PORT, debug=DEBUG)

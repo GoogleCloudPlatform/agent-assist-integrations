@@ -1,0 +1,11 @@
+node_modules/
+dist/
+demo/
+npm-debug.log*
+.env
+.env.*
+*.env
+*sa-key*.json
+*.json.key
+.git
+.github

@@ -62,13 +62,14 @@ if [[ $1 == 'generate-static-resources' ]]; then
 
   # SVG Files
   # Place .svg files in the staticresources directory, then...
-  for file in $(ls force-app/main/default/staticresources/ | grep -E 'svg'); do
-    file=$(echo ${file} | cut -d . -f 1)
+  for svg_path in force-app/main/default/staticresources/*.svg; do
+    [ -e "$svg_path" ] || continue
+    file=$(basename "$svg_path" .svg)
     sf static-resource generate \
-        --name ${file} \
+        --name "${file}" \
         --output-dir force-app/main/default/staticresources \
         --type image/svg+xml
-    rm force-app/main/default/staticresources/${file}.resource # don't need, file exists
+    rm -f "force-app/main/default/staticresources/${file}.resource" # don't need, file exists
   done
 
   # Add file types as needed (or dynamically assign MIME by extension), e.g.

@@ -29,7 +29,9 @@ def check_salesforce_token(token):
     request_headers = {"Authorization": _BEARER_PREFIX + token}
     # Get the user info.
     user_info_url = f"https://{config.SALESFORCE_DOMAIN}/services/oauth2/userinfo"
-    user_info_resp = requests.get(user_info_url, headers=request_headers)
+    user_info_resp = requests.get(
+        user_info_url, headers=request_headers, timeout=10
+    )
     # Check response.
     if user_info_resp.status_code == 200:
         user_info = user_info_resp.json()
@@ -81,7 +83,8 @@ def check_salesforce_lwc_token(token):
         logging.error("SALESFORCE_ORGANIZATION_ID is not set. Auth will fail.")
     user_info_resp = requests.get(
         f"https://{config.SALESFORCE_DOMAIN}/services/oauth2/userinfo?"
-        + urlencode({"access_token": access_token})
+        + urlencode({"access_token": access_token}),
+        timeout=10,
     )
     if user_info_resp.status_code == 200:
         user_info = user_info_resp.json()
@@ -97,10 +100,11 @@ def check_salesforce_lwc_token(token):
             )
     else:
         logging.warning(
-            "Failed to verify Salesforce access_token, %s, %s.",
+            "Failed to verify Salesforce user info, %s, %s.",
             repr(user_info_resp.status_code),
             repr(user_info_resp.reason),
         )
+    return False
 
 
 def check_genesyscloud_token(token):
@@ -179,7 +183,9 @@ def check_twilio_token(token):
     """
     body = {"Token": token}
     response = requests.post(
-        f"https://{config.TWILIO_FLEX_ENVIRONMENT}/verify", json=body
+        f"https://{config.TWILIO_FLEX_ENVIRONMENT}/verify",
+        json=body,
+        timeout=10,
     )
     # If the endpoint return 200 then the token was validated
     if response.status_code == 200:
@@ -212,5 +218,5 @@ def check_five9_token(token):
             logging.warning("Failed to verify the Five9 trust token.")
             return False
     except Exception as e:
-        logging.error("Error during token verification: %s", repr(e))
+        logging.error("Error verifying Five9 authorization header: %s", repr(e))
         return False

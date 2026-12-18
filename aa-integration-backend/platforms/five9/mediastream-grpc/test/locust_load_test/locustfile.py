@@ -55,7 +55,9 @@ class VoiceLoadUser(User):
         # Fetch ID token once per User session to reduce metadata server load
         metadata_url = f"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience={self.audience}"
         metadata_headers = {"Metadata-Flavor": "Google"}
-        token_response = requests.get(metadata_url, headers=metadata_headers)
+        token_response = requests.get(
+            metadata_url, headers=metadata_headers, timeout=10
+        )
         token_response.raise_for_status()
         id_token = token_response.text
 

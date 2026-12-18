@@ -15,6 +15,7 @@
 
 # This script will push the Terraform State to a Twilio Function as an asset.
 set -e
+# shellcheck source=./config.sh
 source ./config.sh
 project_name=$tfstate_service_name
 

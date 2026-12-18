@@ -12,29 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Use the official Node.js 14 image.
+# Use the official Node.js 22 LTS slim image (patched against CVE-2026-111497).
 # https://hub.docker.com/_/node
-FROM node:14-alpine
+FROM node:22-slim AS builder
 
-# Create and change to the app directory.
-RUN mkdir -p /usr/src/app
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM node:22-slim
+
+# Apply OS security updates and remove unused package managers (npm/corepack/yarn)
+# from the production runtime image to eliminate build-tool CVEs.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+        /usr/local/lib/node_modules/npm \
+        /usr/local/lib/node_modules/corepack \
+        /usr/local/bin/npm \
+        /usr/local/bin/npx \
+        /usr/local/bin/corepack \
+        /opt/yarn-*
+
+ENV NODE_ENV=production
+ENV PORT=3000
 WORKDIR /usr/src/app
 
-# Copy application dependency manifests to the container image.
-# A wildcard is used to ensure both package.json AND package-lock.json are copied.
-# Copying this separately prevents re-running npm install on every code change.
-COPY package*.json ./
+COPY --from=builder /usr/src/app/package.json ./
+COPY --from=builder /usr/src/app/node_modules ./node_modules
+COPY --from=builder /usr/src/app/dist ./dist
 
-# Install production dependencies.
-RUN npm install
-
-# Copy local code to the container image.
-COPY . .
+RUN chmod -R a+rX /usr/src/app
+USER node
 
 EXPOSE 3000
 
-# Build TypeScript code.
-CMD ["tsc"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/ping').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-# Run the web service on container startup.
-CMD [ "npm", "start" ]
+CMD ["node", "dist/app.js"]
