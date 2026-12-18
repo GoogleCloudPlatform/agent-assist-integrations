@@ -254,6 +254,13 @@ class TestInterceptorAPI(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_redis_auth_kwargs('/nonexistent/redis_password', '')
 
+    def test_status_endpoint(self):
+        """Verifies GET /status returns HTTP 200 for container healthchecks."""
+        client = app.test_client()
+        response = client.get('/status')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, b'OK')
+
 
 if __name__ == '__main__':
     unittest.main()

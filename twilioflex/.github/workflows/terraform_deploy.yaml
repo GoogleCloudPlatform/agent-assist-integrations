@@ -37,6 +37,9 @@ on:
         type: environment
         description: "Environment to use for deployment"
 
+permissions:
+  contents: read
+
 jobs:
   terraform_deploy:
     environment: ${{ inputs.environment }}

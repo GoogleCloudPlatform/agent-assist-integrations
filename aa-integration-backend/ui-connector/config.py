@@ -36,11 +36,14 @@ REDIS_PASSWORD = os.environ.get('REDIS_PASSWORD', '')
 CONVERSATION_ROUTING_TTL_SECONDS = int(
     os.environ.get('CONVERSATION_ROUTING_TTL_SECONDS', 21600))
 
-# Cloud run could recognize logging files under '/var/log/' folder
-logging.basicConfig(filename=os.environ.get(
-    'LOGGING_FILE', '/var/log/test.log'), level=logging.INFO)
-# Comment this line for local test
-# logging.basicConfig(level=logging.DEBUG)
+# Default to stderr (captured by Cloud Run / container logging) so non-root
+# containers do not require write access to /var/log. Set LOGGING_FILE to log
+# to a specific writable file path instead.
+_LOGGING_FILE = os.environ.get('LOGGING_FILE')
+if _LOGGING_FILE:
+    logging.basicConfig(filename=_LOGGING_FILE, level=logging.INFO)
+else:
+    logging.basicConfig(level=logging.INFO)
 
 # The path to a jwt secret key file. It is specified when mounting the secret key
 # stored in SecretManager to Cloud Run service as a volume.

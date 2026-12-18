@@ -17,11 +17,12 @@
 # configuration, and verifies live HTTP / HTTP2 readiness checks.
 #
 # Usage:
-#   ./scripts/docker_smoke_test.sh [all|backend|five9|genesyscloud|<service>...]
+#   ./scripts/docker_smoke_test.sh [all|backend|five9|genesyscloud|liveperson|salesforce|<service>...]
 #
 # Supported service names:
 #   ui-connector, cloud-pubsub-interceptor, five9-grpc, five9-http,
-#   genesyscloud-audiohook, genesyscloud-frontend
+#   genesyscloud-audiohook, genesyscloud-frontend, liveperson-proxy,
+#   salesforce-canvas
 
 set -euo pipefail
 
@@ -130,7 +131,7 @@ wait_for_http() {
     if [ "$code" = "$expected_code" ]; then
       return 0
     fi
-    if ! docker ps -q -f "name=^${container}$" | grep -q .; then
+    if [ -z "$(docker ps -q -f "name=^${container}$")" ]; then
       echo "Container $container exited prematurely! Logs:"
       docker logs "$container" || true
       return 1
@@ -158,7 +159,7 @@ assert len(data) == 9 and data[3] == 4
 " 2>/dev/null; then
       return 0
     fi
-    if ! docker ps -q -f "name=^${container}$" | grep -q .; then
+    if [ -z "$(docker ps -q -f "name=^${container}$")" ]; then
       echo "Container $container exited prematurely! Logs:"
       docker logs "$container" || true
       return 1
@@ -170,6 +171,18 @@ assert len(data) == 9 and data[3] == 4
   return 1
 }
 
+assert_non_root() {
+  local container="$1"
+  local label="$2"
+  local uid
+  uid="$(docker exec "$container" id -u)"
+  if [ "$uid" = "0" ]; then
+    echo "FAIL: ${label} is running as root (uid=0)" >&2
+    return 1
+  fi
+  printf '%s' "$uid"
+}
+
 smoke_ui_connector() {
   echo "=== Docker smoke: ui-connector ==="
   ensure_redis
@@ -179,6 +192,7 @@ smoke_ui_connector() {
   port="$(free_port)"
   local secret_file="${TMP_DIR}/jwt_secret_key"
   printf 'docker-smoke-jwt-secret-key-at-least-32-bytes!' > "$secret_file"
+  chmod 644 "$secret_file"
 
   docker build -t "$img" "$REPO_ROOT/aa-integration-backend/ui-connector"
   IMAGES+=("$img")
@@ -198,11 +212,12 @@ smoke_ui_connector() {
     -e REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
     -e REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
     -e AUTH_OPTION=Skip \
-    -e LOGGING_FILE=/tmp/ui-connector.log \
     "$img" >/dev/null
 
   wait_for_http "http://127.0.0.1:${port}/status" 200 "$name"
-  echo "PASS: ui-connector (/status -> 200)"
+  local uid
+  uid="$(assert_non_root "$name" "ui-connector")"
+  echo "PASS: ui-connector (/status -> 200, non-root uid=${uid})"
 }
 
 smoke_cloud_pubsub_interceptor() {
@@ -227,11 +242,13 @@ smoke_cloud_pubsub_interceptor() {
     -e REDISPORT=6379 \
     -e REDIS_CA_CERT_PATH=/secret/redis/redis_ca_cert.pem \
     -e REDIS_PASSWORD_PATH=/secret/redis-auth/redis_password \
-    -e LOGGING_FILE=/tmp/pubsub.log \
     "$img" >/dev/null
 
+  wait_for_http "http://127.0.0.1:${port}/status" 200 "$name"
   wait_for_http "http://127.0.0.1:${port}/conversation-lifecycle-event" 204 "$name" POST '{}'
-  echo "PASS: cloud-pubsub-interceptor (POST /conversation-lifecycle-event -> 204)"
+  local uid
+  uid="$(assert_non_root "$name" "cloud-pubsub-interceptor")"
+  echo "PASS: cloud-pubsub-interceptor (/status -> 200, POST /conversation-lifecycle-event -> 204, non-root uid=${uid})"
 }
 
 smoke_five9_grpc() {
@@ -254,7 +271,9 @@ smoke_five9_grpc() {
     "$img" >/dev/null
 
   wait_for_grpc_h2 "$port" "$name"
-  echo "PASS: five9-grpc (gRPC HTTP/2 SETTINGS on :8080)"
+  local uid
+  uid="$(assert_non_root "$name" "five9-grpc")"
+  echo "PASS: five9-grpc (gRPC HTTP/2 SETTINGS on :8080, non-root uid=${uid})"
 }
 
 smoke_five9_http() {
@@ -276,7 +295,9 @@ smoke_five9_http() {
     "$img" >/dev/null
 
   wait_for_http "http://127.0.0.1:${port}/" 200 "$name"
-  echo "PASS: five9-http (/ -> 200)"
+  local uid
+  uid="$(assert_non_root "$name" "five9-http")"
+  echo "PASS: five9-http (/ -> 200, non-root uid=${uid})"
 }
 
 smoke_genesyscloud_audiohook() {
@@ -309,7 +330,9 @@ smoke_genesyscloud_audiohook() {
     "$img" >/dev/null
 
   wait_for_http "http://127.0.0.1:${port}/healthz" 200 "$name"
-  echo "PASS: genesyscloud-audiohook (/healthz -> 200)"
+  local uid
+  uid="$(assert_non_root "$name" "genesyscloud-audiohook")"
+  echo "PASS: genesyscloud-audiohook (/healthz -> 200, non-root uid=${uid})"
 }
 
 smoke_genesyscloud_frontend() {
@@ -331,7 +354,54 @@ smoke_genesyscloud_frontend() {
     "$img" >/dev/null
 
   wait_for_http "http://127.0.0.1:${port}/ping" 200 "$name"
-  echo "PASS: genesyscloud-frontend (/ping -> 200)"
+  local uid
+  uid="$(assert_non_root "$name" "genesyscloud-frontend")"
+  echo "PASS: genesyscloud-frontend (/ping -> 200, non-root uid=${uid})"
+}
+
+smoke_liveperson_proxy() {
+  echo "=== Docker smoke: liveperson-proxy ==="
+  local img="${RUN_ID}-liveperson-proxy"
+  local name="${RUN_ID}-liveperson-proxy"
+  local port
+  port="$(free_port)"
+
+  docker build -t "$img" "$REPO_ROOT/liveperson/proxy-server"
+  IMAGES+=("$img")
+
+  CONTAINERS+=("$name")
+  docker run -d --name "$name" \
+    -p "127.0.0.1:${port}:8080" \
+    -e PORT=8080 \
+    -e JWT_SECRET=smoke-jwt-secret \
+    "$img" >/dev/null
+
+  wait_for_http "http://127.0.0.1:${port}/ping" 200 "$name"
+  local uid
+  uid="$(assert_non_root "$name" "liveperson-proxy")"
+  echo "PASS: liveperson-proxy (/ping -> 200, non-root uid=${uid})"
+}
+
+smoke_salesforce_canvas() {
+  echo "=== Docker smoke: salesforce-canvas ==="
+  local img="${RUN_ID}-salesforce-canvas"
+  local name="${RUN_ID}-salesforce-canvas"
+  local port
+  port="$(free_port)"
+
+  docker build -t "$img" "$REPO_ROOT/salesforce/canvas"
+  IMAGES+=("$img")
+
+  CONTAINERS+=("$name")
+  docker run -d --name "$name" \
+    -p "127.0.0.1:${port}:8080" \
+    -e PORT=8080 \
+    "$img" >/dev/null
+
+  wait_for_http "http://127.0.0.1:${port}/ping" 200 "$name"
+  local uid
+  uid="$(assert_non_root "$name" "salesforce-canvas")"
+  echo "PASS: salesforce-canvas (/ping -> 200, non-root uid=${uid})"
 }
 
 run_target() {
@@ -343,6 +413,8 @@ run_target() {
       smoke_five9_http
       smoke_genesyscloud_audiohook
       smoke_genesyscloud_frontend
+      smoke_liveperson_proxy
+      smoke_salesforce_canvas
       ;;
     backend)
       smoke_ui_connector
@@ -356,12 +428,16 @@ run_target() {
       smoke_genesyscloud_audiohook
       smoke_genesyscloud_frontend
       ;;
+    liveperson) smoke_liveperson_proxy ;;
+    salesforce) smoke_salesforce_canvas ;;
     ui-connector) smoke_ui_connector ;;
     cloud-pubsub-interceptor) smoke_cloud_pubsub_interceptor ;;
     five9-grpc) smoke_five9_grpc ;;
     five9-http) smoke_five9_http ;;
     genesyscloud-audiohook) smoke_genesyscloud_audiohook ;;
     genesyscloud-frontend) smoke_genesyscloud_frontend ;;
+    liveperson-proxy) smoke_liveperson_proxy ;;
+    salesforce-canvas) smoke_salesforce_canvas ;;
     *)
       echo "Unknown target: $1" >&2
       exit 2

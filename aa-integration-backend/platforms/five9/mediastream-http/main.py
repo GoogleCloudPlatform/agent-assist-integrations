@@ -110,7 +110,7 @@ def cti_event_destination():
         # Calculate SHA256 hash of the trust token
         # Five9 requires the response to be a JSON string of the hash
         sha_token = hashlib.sha256(FIVE9_TRUST_TOKEN.encode("utf-8")).hexdigest()
-        logging.info("Validating subscription with token hash: %s", sha_token)
+        logging.info("Validating Five9 webhook subscription challenge.")
         return jsonify(sha_token)
 
     if request.method == "POST":
@@ -193,4 +193,5 @@ def mediastream_event_destination(subscription_id):
 
 if __name__ == "__main__":
     PORT = int(os.getenv("PORT")) if os.getenv("PORT") else 8080
-    app.run(host="0.0.0.0", port=PORT, debug=False)
+    HOST = os.getenv("HOST", "127.0.0.1")
+    app.run(host=HOST, port=PORT, debug=False)

@@ -34,8 +34,10 @@ echo $VOICE_INTERCEPTOR_SERVICE
 gcloud config set project $GCP_PROJECT_ID
 gcloud services enable secretmanager.googleapis.com --quiet
 # Find the redis port and redis IP address by instance id
-export REDISHOST=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(host)'`
-export REDISPORT=`gcloud redis instances describe $REDIS_INSTANCE_ID --region $SERVICE_REGION --format 'value(port)'`
+REDISHOST=$(gcloud redis instances describe "$REDIS_INSTANCE_ID" --region "$SERVICE_REGION" --format 'value(host)')
+export REDISHOST
+REDISPORT=$(gcloud redis instances describe "$REDIS_INSTANCE_ID" --region "$SERVICE_REGION" --format 'value(port)')
+export REDISPORT
 
 echo $REDISHOST
 echo $REDISPORT

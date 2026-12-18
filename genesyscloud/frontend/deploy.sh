@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2024 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -64,7 +65,8 @@ gcloud run deploy $AA_MODULE_APPLICATION_SERVER \
 --allow-unauthenticated \
 --set-env-vars ^~^OAUTH_CLIENT_ID=$OAUTH_CLIENT_ID~GENESYS_CLOUD_REGION=$GENESYS_CLOUD_REGION~GENESYS_CLOUD_ENVIORNMENT=$GENESYS_CLOUD_ENVIORNMENT~CONVERSATION_PROFILE=$CONVERSATION_PROFILE~FEATURES=$FEATURES~PROJECT_ID=$GCP_PROJECT_ID~PROXY_SERVER=$PROXY_SERVER~APPLICATION_SERVER_URL=$APPLICATION_SERVER_URL~CHANNEL=$CHANNEL
 
-export APPLICATION_SERVER_URL=$(gcloud run services describe $AA_MODULE_APPLICATION_SERVER --region us-central1 --format 'value(status.url)')
+APPLICATION_SERVER_URL=$(gcloud run services describe "$AA_MODULE_APPLICATION_SERVER" --region us-central1 --format 'value(status.url)')
+export APPLICATION_SERVER_URL
 
 # Update the application sverver url for cloud run service
 gcloud run deploy $AA_MODULE_APPLICATION_SERVER \

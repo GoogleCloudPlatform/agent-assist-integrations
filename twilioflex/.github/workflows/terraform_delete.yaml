@@ -31,6 +31,9 @@ on:
 # if the resource definition defines something that already exists
 # then it is expected to exist in the state.
 
+permissions:
+  contents: read
+
 jobs:
   delete-terraform-state:
     name: Delete Terraform
